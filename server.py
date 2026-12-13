@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 HOST = "127.0.0.1"
 PORT = 8792
 APP = "Unsloth LLM Tester"
@@ -270,12 +270,13 @@ def canonical_engine(engine: str, model: str) -> str:
 def variant_key(run: dict) -> str:
     model = (run.get("model") or "").strip().lower()
     engine = canonical_engine(run.get("engine") or "", model)
+    version = str(run.get("engine_version") or "").strip()
     spec = (run.get("speculative_type") or "off").strip().lower()
     draft = ""
     if spec in DRAFT_MODES and run.get("spec_draft_n_max") not in (None, ""):
         draft = str(int(run["spec_draft_n_max"]))
     kv = run.get("cache_type_kv") or ""
-    return "|".join((model, engine, spec, draft, kv))
+    return "|".join((model, engine, version, spec, draft, kv))
 
 
 def setting_label(run: dict) -> str:
@@ -283,6 +284,9 @@ def setting_label(run: dict) -> str:
     if spec in DRAFT_MODES and run.get("spec_draft_n_max") not in (None, ""):
         spec = f"{spec} n={int(run['spec_draft_n_max'])}"
     name = run.get("engine_name") or run.get("engine") or "auto"
+    version = str(run.get("engine_version") or "").strip()
+    if version:
+        name = f"{name} {version}"
     return f"{name} · {spec}"
 
 
@@ -297,6 +301,8 @@ def classify_engines(catalog: list, model_id: str) -> tuple[list[dict], list[dic
             "engine": eid,
             "name": eng.get("name") or eid,
             "formats": list(eng.get("formats") or []),
+            "version": str(eng.get("installed_version") or eng.get("version") or "").strip(),
+            "current": bool(eng.get("current")),
         }
         formats = [str(item).lower() for item in brief["formats"]]
         if not eng.get("installed"):
@@ -346,6 +352,7 @@ def build_variants(modes: list, drafts: list, engines: list, fmt: str) -> list[d
             out.append({
                 "engine": eid,
                 "engine_name": eng.get("name") or eid,
+                "engine_version": str(eng.get("version") or ""),
                 "load_engine": eid if eid in ("vllm", "sglang", "tabbyapi") else None,
                 "speculative_type": mode,
                 "spec_draft_n_max": n,
@@ -1141,6 +1148,7 @@ def run_job(settings: dict) -> None:
                 "note": "",
                 "engine": variant["engine"],
                 "engine_name": variant["engine_name"],
+                "engine_version": variant.get("engine_version") or "",
                 "load_engine": variant.get("load_engine"),
                 "speculative_type": variant["speculative_type"],
                 "spec_draft_n_max": variant["spec_draft_n_max"],
@@ -1673,7 +1681,7 @@ def self_test() -> int:
         [
             {"engine": "vllm", "name": "vLLM", "installed": False, "formats": ["safetensors"]},
             {"engine": "sglang", "name": "SGLang", "installed": False, "formats": ["safetensors"]},
-            {"engine": "strata", "name": "Strata", "installed": True, "formats": ["gguf"]},
+            {"engine": "strata", "name": "Strata", "installed": True, "formats": ["gguf"], "installed_version": "0.2.28", "current": True},
             {"engine": "tabbyapi", "name": "ExLlamaV3", "installed": False, "formats": ["exl3", "safetensors"]},
         ],
         "freak/Cyber-GGUF:Q6_K",
@@ -1687,6 +1695,8 @@ def self_test() -> int:
         ("mtp", 2),
         ("mtp", 4),
     ]
+    assert variants[0]["engine_version"] == "0.2.28"
+    assert setting_label(variants[0]) == "Strata 0.2.28 · off"
     safe_use, safe_skip = classify_engines(
         [
             {"engine": "vllm", "name": "vLLM", "installed": True, "formats": ["safetensors"]},

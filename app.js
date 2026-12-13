@@ -206,7 +206,8 @@ function settingText(run) {
   const spec = run.speculative_type || "off";
   const draftModes = { mtp: 1, "mtp+ngram": 1, dspark: 1, dflash: 1 };
   const mode = draftModes[spec] && run.spec_draft_n_max ? spec + " n=" + run.spec_draft_n_max : spec;
-  return (run.engine_name || run.engine || "auto") + " · " + mode;
+  const version = run.engine_version ? " " + run.engine_version : "";
+  return (run.engine_name || run.engine || "auto") + version + " · " + mode;
 }
 
 function chartSet() {
@@ -237,7 +238,9 @@ async function loadEngines() {
     input.value = eng.engine;
     input.checked = true;
     label.appendChild(input);
-    label.appendChild(document.createTextNode(" " + (eng.name || eng.engine)));
+    const version = eng.version ? " " + eng.version : "";
+    const mark = eng.current ? " · Standard" : "";
+    label.appendChild(document.createTextNode(" " + (eng.name || eng.engine) + version + mark));
     box.appendChild(label);
   });
   const reasons = { not_installed: t("notInstalled"), format: t("wrongFormat") };
