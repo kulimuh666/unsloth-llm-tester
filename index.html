@@ -91,9 +91,12 @@
     </div>
     <p class="warnbox" id="oom-warn"></p>
     <div class="bar">
+      <button type="button" id="search" data-i18n="search"></button>
       <button type="button" class="primary" id="start" data-i18n="start"></button>
       <button type="button" id="stop" data-i18n="stop"></button>
     </div>
+    <label><input id="full" type="checkbox"> <span data-i18n="full"></span></label>
+    <p class="sub" id="advice"></p>
   </section>
 
   <section id="live">
@@ -108,7 +111,7 @@
     <div id="help-de">
       <p>Die App lädt kein eigenes Modell. Sie steuert nur Unsloth: Modell wählen, Kontext laden, Prompt füllen, Tokens/s messen, Ergebnis speichern.</p>
       <p>Basis ist der Median aus zwei Läufen bei gefülltem 8k-Kontext, nach einem verworfenen Warmup. Danach werden die angehakten Stufen gefüllt. Die höchste Stufe mit mindestens der Schwelle (Standard 50&nbsp;%) der Basis-Decode-Rate ist das Knie. Die erste Stufe darunter wird gespeichert, dann Stopp. Out-of-Memory ist ein Ergebnis, keine 0 Tokens/s.</p>
-      <p>Der Test vergleicht installierte Engines und MTP an/aus mit n_draft. Nicht installierte Engines und falsches Format werden übersprungen, nicht als 0 Tokens/s gezählt. Sampling bleibt 0 und wird nicht variiert. Ein erneuter Test derselben Einstellung überschreibt die Zeile.</p>
+      <p>Ohne den Haken „voller Test“ liest die App die Modellkarte, sucht allgemein nach Startwerten und misst VRAM und Arbeitsspeicher. Daraus kommen Kontext, KV-Cache, GPU-Layer und, bei MoE, wie viele Experten auf der CPU bleiben. Die Wolke misst nur diese Nachbarn bei 8k und lässt die Kontextleiter nur für die schnellste Einstellung laufen. Der Haken „voller Test“ macht wieder den ganzen Raster. Nicht installierte Engines werden übersprungen. Sampling bleibt 0. Ein erneuter Test derselben Einstellung überschreibt die Zeile.</p>
       <p>Der Intelligenztest (16 kurze Aufgaben, exakt gewertet) läuft nur für die schnellste Einstellung, bei Gleichstand bis 2&nbsp;% darunter. Weitere Zeilen auf der Auswertungsseite anhaken. Nicht auf jeder Kontextstufe und nicht bei 512k.</p>
       <p>Diagramm und Tabelle stehen im eigenen Fenster Auswertung. Der Link oben öffnet es und holt es wieder nach vorn. „Kontexte laden“ braucht einen vollen API-Key. Ein Key „Inference only“ darf nur listen und chatten.</p>
       <p>256k und 512k sind standardmäßig aus. Ein zu großes Fenster kann die GPU leeren und diesen PC hart neu starten.</p>
@@ -117,7 +120,7 @@
     <div id="help-en" hidden>
       <p>This app loads no model of its own. It only drives Unsloth: pick a model, load a context, fill a prompt, measure tokens/s, save the run.</p>
       <p>The baseline is the median of two runs at a filled 8k context, after one discarded warmup. Checked steps are filled next. The knee is the largest step still at or above the threshold (default 50%) of that decode rate. The first step below is saved, then the run stops. Out of memory is a result, not 0 tokens/s.</p>
-      <p>The test compares installed engines and MTP on/off with n_draft. Engines that are not installed, or that cannot read the file, are skipped — not stored as 0 tokens/s. Sampling stays at 0 and is not swept. Retesting the same setting replaces that row.</p>
+      <p>Without “full test”, the app reads the model card, searches for start settings and measures VRAM and RAM. That sets context, KV cache, GPU layers and, for MoE, how many experts stay on the CPU. The cloud measures only those neighbors at 8k, then climbs the context ladder only for the fastest setting. “Full test” runs the whole grid again. Engines that are not installed are skipped. Sampling stays at 0. Retesting the same setting replaces that row.</p>
       <p>The intelligence set (16 short exact-match questions) runs only for the fastest setting, and for any other within 2%. Tick more rows on the results page. Not on every context step, and not at 512k.</p>
       <p>The chart and the table open in their own results window. The link above opens it and brings it forward again. “Load contexts” needs a full API key. An “inference only” key can list and chat, not load.</p>
       <p>256k and 512k are off by default. A window that does not fit can OOM the GPU and hard-reboot this PC.</p>

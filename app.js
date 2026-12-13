@@ -15,6 +15,9 @@ const I18N = {
     kv: "KV-Cache beim Laden",
     loadContexts: "Kontexte laden (voller Key, ein Modell im Speicher)",
     start: "Test starten",
+  search: "Einstellungen suchen",
+  full: "voller Test",
+  searching: "suche Karte, Web und Hardware…",
     stop: "Stopp",
     live: "Lauf",
     results: "Vergleich",
@@ -65,6 +68,9 @@ const I18N = {
     kv: "KV cache when loading",
     loadContexts: "Load contexts (full key, one model in memory)",
     start: "Start test",
+    search: "Find settings",
+    full: "full test",
+    searching: "reading the card, the web and this PC…",
     stop: "Stop",
     live: "Run",
     results: "Comparison",
@@ -104,7 +110,8 @@ const STEP_ORDER = [8192, 16384, 32768, 65536, 131072, 262144, 524288];
 const STEP_ON = new Set([8192, 16384, 32768, 65536, 131072]);
 let LANG = "de";
 let LABELS = {};
-let pollTimer = 0;
+let foundAdvice = null;
+let pollTimer = null;
 
 function el(id) { return document.getElementById(id); }
 function t(key) { return (I18N[LANG] && I18N[LANG][key]) || key; }
@@ -136,6 +143,11 @@ function oomWarn() {
   if (!warn) return;
   const big = [...document.querySelectorAll("#steps input:checked")].some((node) => Number(node.value) >= 262144);
   warn.textContent = big ? t("warn") : "";
+}
+
+function fullTest() {
+  const box = el("full");
+  return !!(box && box.checked);
 }
 
 function selectedModel() {
@@ -223,7 +235,12 @@ function settingText(run) {
   const draftModes = { mtp: 1, "mtp+ngram": 1, dspark: 1, dflash: 1 };
   const mode = draftModes[spec] && run.spec_draft_n_max ? spec + " n=" + run.spec_draft_n_max : spec;
   const version = run.engine_version ? " " + run.engine_version : "";
-  return (run.engine_name || run.engine || "auto") + version + " · " + mode;
+  let text = (run.engine_name || run.engine || "auto") + version + " · " + mode;
+  if (run.gpu_memory_mode === "manual" && Number(run.gpu_layers) >= 0) {
+    text += " · gpu " + run.gpu_layers;
+    if (run.n_cpu_moe) text += " · moe " + run.n_cpu_moe;
+  }
+  return text;
 }
 
 function chartSet() {
@@ -442,6 +459,8 @@ function showRun(job) {
   const bench = el("bench");
   if (start) start.disabled = running;
   if (stop) stop.disabled = !running;
+  const search = el("search");
+  if (search) search.disabled = running;
   if (bench) bench.disabled = running;
 }
 
@@ -457,6 +476,24 @@ async function poll() {
   } catch (err) {
     pollTimer = setTimeout(poll, 2000);
   }
+}
+
+async function searchSettings() {
+  const model = selectedModel();
+  const box = el("advice");
+  if (!model) {
+    if (box) box.textContent = t("noModel");
+    return;
+  }
+  if (box) box.textContent = t("searching");
+  const advice = await api("/api/settings/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model }),
+  });
+  advice.model = model;
+  foundAdvice = advice;
+  if (box) box.textContent = advice.note || "";
 }
 
 async function startTest() {
@@ -482,8 +519,10 @@ async function startTest() {
       modes: checkedValues("modes"),
       drafts: checkedValues("drafts").map(Number),
       engines: document.querySelector("#engines input") ? checkedValues("engines") : undefined,
-      intelligence: true
-    })
+      intelligence: true,
+      cloud: !fullTest(),
+      advice: (!fullTest() && foundAdvice && foundAdvice.model === model) ? foundAdvice : null,
+      }),
   });
   if (pollTimer) clearTimeout(pollTimer);
   poll();
@@ -563,9 +602,13 @@ on("start", "click", () => startTest().catch((err) => {
   const progress = el("progress");
   if (progress) progress.textContent = err.message;
 }));
+on("search", "click", () => searchSettings().catch((err) => {
+  const box = el("advice");
+  if (box) box.textContent = err.message;
+}));
 on("stop", "click", () => api("/api/test/stop", { method: "POST" }).catch(() => {}));
-on("model", "change", () => { loadEngines().catch(() => {}); });
-on("model-manual", "change", () => { loadEngines().catch(() => {}); });
+on("model", "change", () => { foundAdvice = null; const box = el("advice"); if (box) box.textContent = ""; loadEngines().catch(() => {}); });
+on("model-manual", "change", () => { foundAdvice = null; const box = el("advice"); if (box) box.textContent = ""; loadEngines().catch(() => {}); });
 on("bench", "click", async () => {
   const keys = [...document.querySelectorAll("#table-wrap input[data-kind='iq']:checked")].map((node) => node.dataset.key).filter(Boolean);
   const status = el("bench-status");

@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 REPO = "kulimuh666/unsloth-llm-tester"
 GITHUB_URL = f"https://github.com/{REPO}"
 HOST = "127.0.0.1"
@@ -376,7 +376,19 @@ def variant_key(run: dict) -> str:
     if spec in DRAFT_MODES and run.get("spec_draft_n_max") not in (None, ""):
         draft = str(int(run["spec_draft_n_max"]))
     kv = run.get("cache_type_kv") or ""
-    return "|".join((model, engine, version, spec, draft, kv))
+    parts = [model, engine, version, spec, draft, kv]
+    if (run.get("gpu_memory_mode") or "") == "manual":
+        try:
+            layers = int(run.get("gpu_layers"))
+        except (TypeError, ValueError):
+            layers = -1
+        try:
+            moe = int(run.get("n_cpu_moe") or 0)
+        except (TypeError, ValueError):
+            moe = 0
+        if layers >= 0:
+            parts.append(f"g{layers}m{moe}")
+    return "|".join(parts)
 
 
 def setting_label(run: dict) -> str:
@@ -387,7 +399,21 @@ def setting_label(run: dict) -> str:
     version = str(run.get("engine_version") or "").strip()
     if version:
         name = f"{name} {version}"
-    return f"{name} · {spec}"
+    label = f"{name} · {spec}"
+    if (run.get("gpu_memory_mode") or "") == "manual":
+        try:
+            layers = int(run.get("gpu_layers"))
+        except (TypeError, ValueError):
+            layers = -1
+        if layers >= 0:
+            label += f" · gpu {layers}"
+            try:
+                moe = int(run.get("n_cpu_moe") or 0)
+            except (TypeError, ValueError):
+                moe = 0
+            if moe:
+                label += f" · moe {moe}"
+    return label
 
 
 def classify_engines(catalog: list, model_id: str, llama_version: str = "") -> tuple[list[dict], list[dict]]:
@@ -472,6 +498,469 @@ def build_variants(modes: list, drafts: list, engines: list, fmt: str) -> list[d
                 "spec_draft_n_max": n,
             })
     return out
+
+
+_BPW = (
+    ("IQ2", 2.2), ("IQ3", 3.4), ("IQ4", 4.3),
+    ("Q2", 2.6), ("Q3", 3.5), ("Q4", 4.8), ("Q5", 5.5), ("Q6", 6.6), ("Q8", 8.5),
+    ("F16", 16.0), ("BF16", 16.0),
+)
+
+
+def read_hardware() -> dict:
+    """VRAM and RAM of this PC. Missing tools leave zeros, they do not raise."""
+    info = {"gpu": "", "vram_mib": 0, "vram_free_mib": 0, "ram_mib": 0, "ram_free_mib": 0}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+            text=True, timeout=8, stderr=subprocess.DEVNULL,
+        )
+        name, total, free = [part.strip() for part in out.strip().splitlines()[0].split(",")]
+        info["gpu"] = name
+        info["vram_mib"] = int(float(total))
+        info["vram_free_mib"] = int(float(free))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        pass
+    try:
+        import ctypes
+
+        class _Mem(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        stat = _Mem()
+        stat.dwLength = ctypes.sizeof(_Mem)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+            info["ram_mib"] = int(stat.ullTotalPhys // (1024 * 1024))
+            info["ram_free_mib"] = int(stat.ullAvailPhys // (1024 * 1024))
+    except (AttributeError, OSError):
+        pass
+    return info
+
+
+def estimate_weight_gib(model: str) -> float | None:
+    """Rough GGUF weight size from the name. Active-param tags like A3B are ignored."""
+    text = (model or "").upper()
+    found = re.findall(r"(?<![A-Z])(\d+(?:\.\d+)?)B\b", text)
+    if not found:
+        return None
+    params = float(found[0])
+    bpw = next((bits for prefix, bits in _BPW if prefix in text), None)
+    if not bpw or params <= 0:
+        return None
+    return params * bpw / 8.0
+
+
+def _as_ctx(num: str, suffix: str | None) -> int | None:
+    n = float(num)
+    if suffix:
+        n *= 1024
+    n = int(n)
+    if 2048 <= n <= 1_048_576:
+        return n
+    return None
+
+
+def parse_context(text: str) -> int | None:
+    rec = re.search(r"(?i)recommend\w{0,8}.{0,80}?(\d+(?:\.\d+)?)\s*([kK])?\s*context", text)
+    if not rec:
+        rec = re.search(r"(?i)(\d+(?:\.\d+)?)\s*([kK])?\s*context.{0,40}?recommend", text)
+    if rec:
+        n = _as_ctx(rec.group(1), rec.group(2))
+        if n:
+            return n
+    m = re.search(
+        r"(?i)(?:context(?:\s+length|\s+window)?|n_ctx(?:_train)?|max_position_embeddings|max_seq_len(?:gth)?)\D{0,16}(\d+(?:\.\d+)?)\s*([kK])?",
+        text,
+    )
+    if m:
+        return _as_ctx(m.group(1), m.group(2))
+    m = re.search(r"(?i)(\d+)\s*([kK])\s*context", text)
+    if m:
+        return _as_ctx(m.group(1), m.group(2))
+    return None
+
+
+def snap_context(n: int | None) -> int | None:
+    """Nearest ladder step. Above 128k stays at 128k; 256k and 512k stay off."""
+    if not n:
+        return None
+    if n > 131072:
+        return 131072
+    for step in STEPS:
+        if step <= 131072 and step >= n * 0.9:
+            return step
+    return 131072
+
+
+def parse_settings_text(text: str) -> dict:
+    kv = ""
+    m = re.search(r"(?i)(?:\bkv\b|cache_type_kv).{0,40}\b(f16|bf16|q8_0|q4_0|q4_1|q5_0|q5_1|iq4_nl)\b", text)
+    if m and m.group(1).lower() in KV_CHOICES:
+        kv = m.group(1).lower()
+    spec = None
+    draft = None
+    if re.search(r"(?i)\bmtp\b|multi[- ]token", text):
+        spec = "mtp"
+    elif re.search(r"(?i)\bngram\b", text):
+        spec = "ngram"
+    dm = re.search(r"(?i)(?:n_draft|draft(?:\s+tokens)?|spec_draft)\D{0,8}(\d+)", text)
+    if dm and 1 <= int(dm.group(1)) <= 16:
+        draft = int(dm.group(1))
+    n_layers = None
+    for pat in (r"(?i)num_hidden_layers\D{0,8}(\d+)", r"(?i)block_count\D{0,8}(\d+)"):
+        hit = re.search(pat, text)
+        if hit and 4 <= int(hit.group(1)) <= 256:
+            n_layers = int(hit.group(1))
+            break
+    n_moe = None
+    hit = re.search(r"(?i)moe_layer_count\D{0,8}(\d+)", text) or re.search(r"(?i)(\d+)\s+moe layers", text)
+    if hit and 1 <= int(hit.group(1)) <= 256:
+        n_moe = int(hit.group(1))
+    gpu_layers = None
+    hit = re.search(r"(?i)(?:gpu[-_ ]layers|--gpu-layers)\D{0,8}(\d+)", text)
+    if hit and 0 <= int(hit.group(1)) <= 256:
+        gpu_layers = int(hit.group(1))
+    n_cpu_moe = None
+    hit = re.search(r"(?i)(?:n[-_ ]cpu[-_ ]moe|--n-cpu-moe)\D{0,8}(\d+)", text)
+    if hit and 0 <= int(hit.group(1)) <= 256:
+        n_cpu_moe = int(hit.group(1))
+    return {
+        "context": parse_context(text),
+        "cache_type_kv": kv,
+        "speculative_type": spec,
+        "draft": draft,
+        "n_layers": n_layers,
+        "n_moe_layers": n_moe,
+        "gpu_layers": gpu_layers,
+        "n_cpu_moe": n_cpu_moe,
+    }
+
+
+def fit_placement(vram_mib: int, weight_gib: float | None, n_layers: int | None, n_moe_layers: int) -> dict:
+    """auto when the weights fit, or when the layer count is unknown. Otherwise pin layers."""
+    auto = {"gpu_memory_mode": "auto", "gpu_layers": -1, "n_cpu_moe": 0}
+    if not vram_mib or not weight_gib or not n_layers:
+        return auto
+    usable = vram_mib - 1536
+    if usable <= 0:
+        return auto
+    weight_mib = weight_gib * 1024.0
+    if weight_mib <= usable:
+        return auto
+    frac = max(0.0, min(1.0, usable / weight_mib))
+    if n_moe_layers:
+        on_cpu = int(round(n_moe_layers * (1.0 - frac)))
+        on_cpu = max(0, min(int(n_moe_layers), on_cpu))
+        if on_cpu <= 0:
+            return auto
+        return {"gpu_memory_mode": "manual", "gpu_layers": int(n_layers), "n_cpu_moe": on_cpu}
+    layers = max(1, min(int(n_layers), int(n_layers * frac)))
+    if layers >= n_layers:
+        return auto
+    return {"gpu_memory_mode": "manual", "gpu_layers": layers, "n_cpu_moe": 0}
+
+
+def cloud_steps(ctx: int | None) -> list[int]:
+    """From 8k through the advised context, plus one step, never 256k or 512k."""
+    cap = min(ctx or 32768, 131072)
+    out: list[int] = []
+    for step in STEPS:
+        if step > 131072:
+            break
+        out.append(step)
+        if step >= cap:
+            nxt = next((s for s in STEPS if s > step and s <= 131072), None)
+            if nxt and nxt not in out:
+                out.append(nxt)
+            break
+    return out or [8192]
+
+
+def advise_settings(model: str, hardware: dict, text: str, llm: dict | None = None) -> dict:
+    parsed = parse_settings_text(text or "")
+    for key in ("context", "cache_type_kv", "speculative_type", "draft", "n_layers", "n_moe_layers"):
+        if parsed.get(key) in (None, "") and llm and llm.get(key) not in (None, ""):
+            parsed[key] = llm[key]
+    weight = estimate_weight_gib(model)
+    if parsed.get("gpu_layers") is not None:
+        placement = {
+            "gpu_memory_mode": "manual",
+            "gpu_layers": int(parsed["gpu_layers"]),
+            "n_cpu_moe": int(parsed.get("n_cpu_moe") or 0),
+        }
+    else:
+        placement = fit_placement(
+            int(hardware.get("vram_mib") or 0),
+            weight,
+            parsed.get("n_layers"),
+            int(parsed.get("n_moe_layers") or 0),
+        )
+    ctx = snap_context(parsed.get("context"))
+    spec = parsed.get("speculative_type") or "mtp"
+    if spec not in SPEC_MODES:
+        spec = "mtp"
+    try:
+        draft = int(parsed.get("draft") or 2)
+    except (TypeError, ValueError):
+        draft = 2
+    draft = min(16, max(1, draft))
+    kv = parsed.get("cache_type_kv") or ""
+    if kv not in KV_CHOICES:
+        kv = ""
+    bits = []
+    gpu = hardware.get("gpu") or ""
+    vram = int(hardware.get("vram_mib") or 0)
+    ram = int(hardware.get("ram_mib") or 0)
+    if gpu and vram:
+        bits.append(f"{gpu}, {round(vram / 1024)} GB VRAM")
+    elif vram:
+        bits.append(f"{round(vram / 1024)} GB VRAM")
+    if ram:
+        bits.append(f"{round(ram / 1024)} GB RAM")
+    if parsed.get("context") and parsed["context"] > 131072:
+        bits.append(f"Karte nennt {fmt_ctx(parsed['context'])}")
+    elif ctx:
+        bits.append(f"Kontext {fmt_ctx(ctx)}")
+    else:
+        bits.append("kein Kontext genannt")
+    if weight:
+        bits.append(f"Gewichte ca. {weight:.0f} GB")
+    if placement["gpu_memory_mode"] == "manual":
+        extra = f"GPU-Layer {placement['gpu_layers']}"
+        if placement["n_cpu_moe"]:
+            extra += f", MoE auf CPU {placement['n_cpu_moe']}"
+        bits.append(extra)
+    else:
+        bits.append("Layer Auto")
+    if llm:
+        bits.append("mit dem geladenen Modell gelesen")
+    bits.append("Sonden um diesen Punkt, Leiter nur für die schnellste")
+    return {
+        "model": model,
+        "context": ctx,
+        "cache_type_kv": kv,
+        "speculative_type": spec,
+        "draft": draft,
+        "placement": placement,
+        "steps": cloud_steps(ctx),
+        "weight_gib": round(weight, 1) if weight else None,
+        "n_layers": parsed.get("n_layers"),
+        "n_moe_layers": parsed.get("n_moe_layers"),
+        "hardware": hardware,
+        "note": ". ".join(bits),
+    }
+
+
+def clean_advice(raw, model: str) -> dict | None:
+    if not isinstance(raw, dict) or str(raw.get("model") or "") != model:
+        return None
+    steps = []
+    for item in raw.get("steps") or []:
+        try:
+            n = int(item)
+        except (TypeError, ValueError):
+            continue
+        if n in STEPS and n <= 131072 and n not in steps:
+            steps.append(n)
+    if not steps:
+        return None
+    place = raw.get("placement") if isinstance(raw.get("placement"), dict) else {}
+    mode = place.get("gpu_memory_mode") or "auto"
+    try:
+        layers = int(place.get("gpu_layers")) if place.get("gpu_layers") is not None else -1
+        moe = int(place.get("n_cpu_moe") or 0)
+    except (TypeError, ValueError):
+        mode, layers, moe = "auto", -1, 0
+    if mode != "manual" or layers < 0 or layers > 256 or moe < 0 or moe > 256:
+        mode, layers, moe = "auto", -1, 0
+    spec = raw.get("speculative_type") or "mtp"
+    if spec not in SPEC_MODES:
+        spec = "mtp"
+    try:
+        draft = int(raw.get("draft") or 2)
+    except (TypeError, ValueError):
+        draft = 2
+    kv = raw.get("cache_type_kv") or ""
+    if kv not in KV_CHOICES:
+        kv = ""
+    return {
+        "model": model,
+        "speculative_type": spec,
+        "draft": min(16, max(1, draft)),
+        "cache_type_kv": kv,
+        "placement": {"gpu_memory_mode": mode, "gpu_layers": layers, "n_cpu_moe": moe},
+        "steps": steps,
+        "note": str(raw.get("note") or "")[:400],
+    }
+
+
+def cloud_candidates(advice: dict, engines: list[dict], fmt: str) -> list[dict]:
+    """Center, spec neighbor, memory neighbor, one draft neighbor. At most four loads."""
+    if not engines:
+        return []
+    eng = next((item for item in engines if item.get("engine") == "llama.cpp"), engines[0])
+    eid = str(eng.get("engine") or "llama.cpp")
+    spec_ok = fmt == "gguf" and eid in ("llama.cpp", "strata", "auto", "")
+    spec = advice.get("speculative_type") if spec_ok else "off"
+    if spec not in SPEC_MODES:
+        spec = "mtp" if spec_ok else "off"
+    draft = int(advice.get("draft") or 2)
+    kv = advice.get("cache_type_kv") or ""
+    place = advice.get("placement") or {"gpu_memory_mode": "auto", "gpu_layers": -1, "n_cpu_moe": 0}
+    if fmt != "gguf":
+        place = {"gpu_memory_mode": "auto", "gpu_layers": -1, "n_cpu_moe": 0}
+    rows: list[dict] = []
+    seen: set[tuple] = set()
+
+    def add(mode: str, n: int | None, placement: dict) -> None:
+        if len(rows) >= 4:
+            return
+        if not spec_ok:
+            mode, n = "off", None
+        if mode not in DRAFT_MODES:
+            n = None
+        marker = (mode, n, placement.get("gpu_memory_mode"), placement.get("gpu_layers"), placement.get("n_cpu_moe"), kv)
+        if marker in seen:
+            return
+        seen.add(marker)
+        load_engine = "auto" if eid in ("llama.cpp", "auto", "") else (eid if eid in ("vllm", "sglang", "tabbyapi", "strata") else None)
+        rows.append({
+            "engine": eid,
+            "engine_name": eng.get("name") or eid,
+            "engine_version": str(eng.get("version") or ""),
+            "load_engine": load_engine,
+            "speculative_type": mode,
+            "spec_draft_n_max": n,
+            "cache_type_kv": kv,
+            "gpu_memory_mode": placement.get("gpu_memory_mode") or "auto",
+            "gpu_layers": int(placement.get("gpu_layers") if placement.get("gpu_layers") is not None else -1),
+            "n_cpu_moe": int(placement.get("n_cpu_moe") or 0),
+        })
+
+    add(spec, draft if spec in DRAFT_MODES else None, place)
+    if spec_ok and spec != "off":
+        add("off", None, place)
+    elif spec_ok:
+        add("mtp", 2, place)
+    if place.get("gpu_memory_mode") == "manual":
+        add(spec, draft if spec in DRAFT_MODES else None, {"gpu_memory_mode": "auto", "gpu_layers": -1, "n_cpu_moe": 0})
+    if spec_ok and spec in DRAFT_MODES:
+        other = 4 if draft <= 2 else 2
+        add(spec, other, place)
+    return rows
+
+
+def fetch_text(url: str, limit: int = 70000, timeout: float = 8) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "unsloth-llm-tester"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(limit).decode("utf-8", "replace")
+    except (OSError, urllib.error.URLError, TimeoutError):
+        return ""
+
+
+def web_snippets(query: str) -> str:
+    url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
+    html = fetch_text(url, limit=40000)
+    if not html:
+        return ""
+    parts = re.findall(r'class="result__snippet"[^>]*>(.*?)</(?:a|td|span)>', html, re.S)
+    lines = []
+    for raw in parts[:6]:
+        text = re.sub(r"<[^>]+>", " ", raw)
+        text = re.sub(r"\s+", " ", text).strip()
+        if text:
+            lines.append(text)
+    return "\n".join(lines)
+
+
+def gather_sources(model: str, hardware: dict) -> tuple[str, list[str]]:
+    repo, _variant = split_model(model)
+    chunks: list[str] = []
+    sources: list[str] = []
+    if "/" in repo and "\\" not in repo and not re.match(r"^[A-Za-z]:", repo):
+        readme = fetch_text(f"https://huggingface.co/{repo}/raw/main/README.md")
+        if readme:
+            sources.append("huggingface")
+            chunks.append(readme[:20000])
+        api = fetch_text(f"https://huggingface.co/api/models/{urllib.parse.quote(repo)}")
+        if api:
+            if "huggingface" not in sources:
+                sources.append("huggingface")
+            chunks.append(api[:8000])
+        cfg = fetch_text(f"https://huggingface.co/{repo}/raw/main/config.json", limit=20000)
+        if cfg:
+            chunks.append(cfg[:8000])
+    vram = int(hardware.get("vram_mib") or 0)
+    ram = int(hardware.get("ram_mib") or 0)
+    query = f"{repo} llama.cpp recommended settings gpu layers moe {round(vram / 1024) if vram else ''}GB VRAM {round(ram / 1024) if ram else ''}GB RAM"
+    web = web_snippets(" ".join(query.split()))
+    if web:
+        sources.append("web")
+        chunks.append(web)
+    return "\n".join(chunks), sources
+
+
+def parse_llm_json(text: str) -> dict:
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return {}
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict = {}
+    ctx = data.get("context")
+    if isinstance(ctx, (int, float)) and 2048 <= int(ctx) <= 1_048_576:
+        out["context"] = int(ctx)
+    kv = str(data.get("cache_type_kv") or "").lower()
+    if kv in KV_CHOICES:
+        out["cache_type_kv"] = kv
+    spec = str(data.get("speculative_type") or "").lower()
+    if spec in SPEC_MODES:
+        out["speculative_type"] = spec
+    draft = data.get("draft")
+    if isinstance(draft, (int, float)) and 1 <= int(draft) <= 16:
+        out["draft"] = int(draft)
+    for key, lo, hi in (("n_layers", 4, 256), ("n_moe_layers", 1, 256)):
+        value = data.get(key)
+        if isinstance(value, (int, float)) and lo <= int(value) <= hi:
+            out[key] = int(value)
+    return out
+
+
+def ask_loaded(client: "Unsloth", hardware: dict, text: str) -> dict:
+    if not text.strip():
+        return {}
+    try:
+        loaded = client.loaded_id() or ""
+    except UnslothError:
+        return {}
+    if not loaded:
+        return {}
+    prompt = (
+        "Hardware JSON: " + json.dumps(hardware) + "\n\nNotes:\n" + text[:6000]
+        + "\n\nExtract llama.cpp start settings. Reply with JSON only. "
+        + "Use null when the notes do not say. Do not invent layer counts.\n"
+        + '{"context":null,"cache_type_kv":null,"speculative_type":null,"draft":null,"n_layers":null,"n_moe_layers":null}'
+    )
+    try:
+        row = client.complete(loaded, prompt, 180, timeout=120)
+    except UnslothError:
+        return {}
+    return parse_llm_json(row.get("text") or "")
 
 
 def fastest_runs(runs: list[dict]) -> list[dict]:
@@ -716,6 +1205,7 @@ class Unsloth:
         speculative_type: str | None = None,
         spec_draft_n_max: int | None = None,
         engine: str | None = None,
+        placement: dict | None = None,
     ) -> None:
         repo, variant = split_model(model)
         body = {
@@ -734,6 +1224,19 @@ class Unsloth:
             body["speculative_type"] = speculative_type
         if spec_draft_n_max and speculative_type in DRAFT_MODES:
             body["spec_draft_n_max"] = int(spec_draft_n_max)
+        place = placement or {}
+        if weight_format(model) == "gguf" and place.get("gpu_memory_mode") == "manual":
+            try:
+                layers = int(place.get("gpu_layers"))
+            except (TypeError, ValueError):
+                layers = -1
+            if layers >= 0:
+                body["gpu_memory_mode"] = "manual"
+                body["gpu_layers"] = layers
+                try:
+                    body["n_cpu_moe"] = max(0, int(place.get("n_cpu_moe") or 0))
+                except (TypeError, ValueError):
+                    body["n_cpu_moe"] = 0
         code, data, text = self.post_json("/api/inference/load", body, timeout=1200)
         detail = text[:800]
         if isinstance(data, dict) and data.get("error"):
@@ -991,6 +1494,7 @@ def load_watched(
     spec_draft_n_max: int | None,
     engine: str | None,
     label: str,
+    placement: dict | None = None,
 ) -> str:
     stop_beat = threading.Event()
     started = time.time()
@@ -1003,7 +1507,7 @@ def load_watched(
     log(label)
     threading.Thread(target=beat, daemon=True).start()
     try:
-        client.load(model, context, cache_type_kv, speculative_type, spec_draft_n_max, engine)
+        client.load(model, context, cache_type_kv, speculative_type, spec_draft_n_max, engine, placement)
         return wait_until_loaded(client, model)
     finally:
         stop_beat.set()
@@ -1018,6 +1522,21 @@ def engine_for_load(run: dict) -> str | None:
     return None
 
 
+def placement_from(run: dict) -> dict:
+    mode = run.get("gpu_memory_mode") or "auto"
+    try:
+        layers = int(run.get("gpu_layers")) if run.get("gpu_layers") is not None else -1
+    except (TypeError, ValueError):
+        layers = -1
+    try:
+        moe = int(run.get("n_cpu_moe") or 0)
+    except (TypeError, ValueError):
+        moe = 0
+    if mode != "manual" or layers < 0:
+        return {"gpu_memory_mode": "auto", "gpu_layers": -1, "n_cpu_moe": 0}
+    return {"gpu_memory_mode": "manual", "gpu_layers": layers, "n_cpu_moe": max(0, moe)}
+
+
 def score_intelligence(client: Unsloth, run: dict) -> None:
     label = f"Intelligenz {setting_label(run)}"
     loaded = load_watched(
@@ -1029,6 +1548,7 @@ def score_intelligence(client: Unsloth, run: dict) -> None:
         run.get("spec_draft_n_max"),
         engine_for_load(run),
         f"{label} load",
+        placement_from(run),
     )
     correct = 0
     items = []
@@ -1113,6 +1633,7 @@ def walk_ladder(
                     run.get("spec_draft_n_max"),
                     engine_for_load(run),
                     label,
+                    placement_from(run),
                 )
             except UnslothError as exc:
                 status = "oom" if is_oom(exc.detail) else "error"
@@ -1198,6 +1719,103 @@ def run_selected_benchmark(settings: dict) -> None:
         set_job(status="error", phase="error", message=str(exc)[:200])
 
 
+def blank_run(model: str, variant: dict, threshold: float, max_tokens: int, repeats: int, load_contexts: bool, index: int) -> dict:
+    run = {
+        "id": f"{time.strftime('%Y%m%d-%H%M%S')}-{index}",
+        "model": model,
+        "started": now_iso(),
+        "status": "running",
+        "threshold": threshold,
+        "max_tokens": max_tokens,
+        "repeats": repeats,
+        "load_contexts": load_contexts,
+        "cache_type_kv": variant.get("cache_type_kv") or "",
+        "steps": [],
+        "max_fit": None,
+        "baseline_decode_tps": None,
+        "knee_context": None,
+        "knee_decode_tps": None,
+        "note": "",
+        "engine": variant.get("engine"),
+        "engine_name": variant.get("engine_name"),
+        "engine_version": variant.get("engine_version") or "",
+        "load_engine": variant.get("load_engine"),
+        "speculative_type": variant.get("speculative_type"),
+        "spec_draft_n_max": variant.get("spec_draft_n_max"),
+        "gpu_memory_mode": variant.get("gpu_memory_mode") or "auto",
+        "gpu_layers": variant.get("gpu_layers", -1),
+        "n_cpu_moe": variant.get("n_cpu_moe") or 0,
+    }
+    run["key"] = variant_key(run)
+    return run
+
+
+def run_cloud(settings, client, model, engines, threshold, max_tokens, repeats, load_contexts, cache_type_kv, want_iq, steps) -> None:
+    """Probe a few neighbors at 8k, then climb the context ladder only for the fastest."""
+    hardware = read_hardware()
+    given = clean_advice(settings.get("advice"), model)
+    if given is None:
+        text, sources = gather_sources(model, hardware)
+        advice = advise_settings(model, hardware, text, {})
+        if sources:
+            advice["note"] += ". Quellen: " + ", ".join(sources)
+    else:
+        advice = given
+    if cache_type_kv:
+        advice["cache_type_kv"] = cache_type_kv
+    log(advice.get("note") or "wolke")
+    cands = cloud_candidates(advice, engines, weight_format(model))
+    if not cands:
+        raise UnslothError("no_engine", "keine passende Engine")
+    if cache_type_kv:
+        for cand in cands:
+            cand["cache_type_kv"] = cache_type_kv
+    probes: list[dict] = []
+    for index, variant in enumerate(cands, start=1):
+        if stop_requested():
+            set_job(status="cancelled", phase="cancelled", message="stopped")
+            return
+        run = blank_run(model, variant, threshold, max_tokens, repeats, load_contexts, index)
+        run["note"] = "Sonde"
+        prefix = f"Sonde {index}/{len(cands)} {setting_label(run)}"
+        set_job(status="running", phase="load", message=prefix, run=run)
+        walk_ladder(client, run, [8192], max_tokens, repeats, run.get("cache_type_kv") or "", prefix)
+        finish_variant(run)
+        probes.append(run)
+    ranked = [
+        item for item in probes
+        if isinstance(item.get("baseline_decode_tps"), (int, float)) and item["baseline_decode_tps"] > 0
+    ]
+    ranked.sort(key=lambda item: float(item["baseline_decode_tps"]), reverse=True)
+    if stop_requested():
+        set_job(status="cancelled", phase="cancelled", message="stopped", run=probes[-1] if probes else None)
+        return
+    if not ranked:
+        last = probes[-1] if probes else None
+        set_job(status="error", phase="error", message=(last or {}).get("note") or "keine Sonde", run=last)
+        return
+    best = ranked[0]
+    if not load_contexts:
+        message = f"schnellste {setting_label(best)} {best.get('baseline_decode_tps')} t/s"
+        set_job(status="done", phase="done", message=message, run=best)
+        return
+    winner = blank_run(model, best, threshold, max_tokens, repeats, load_contexts, 9)
+    prefix = f"Leiter {setting_label(winner)}"
+    set_job(status="running", phase="load", message=prefix, run=winner)
+    ladder = [int(step) for step in steps if int(step) in STEPS] or advice["steps"]
+    walk_ladder(client, winner, ladder, max_tokens, repeats, winner.get("cache_type_kv") or "", prefix)
+    winner["note"] = advice.get("note") or ""
+    finish_variant(winner)
+    if want_iq and not stop_requested() and winner.get("baseline_decode_tps"):
+        score_intelligence(client, winner)
+        upsert_run(winner)
+    message = f"schnellste {setting_label(winner)} {winner.get('baseline_decode_tps')} t/s"
+    iq = winner.get("intelligence") or {}
+    if iq:
+        message += f", Intelligenz {iq.get('correct')}/{iq.get('total')}"
+    set_job(status="done", phase="done", message=message, run=winner)
+
+
 def run_job(settings: dict) -> None:
     if settings.get("benchmark_keys"):
         run_selected_benchmark(settings)
@@ -1243,6 +1861,12 @@ def run_job(settings: dict) -> None:
         variants = build_variants(list(modes), list(drafts or []), use, weight_format(model))
         if not variants:
             raise UnslothError("no_engine", "keine passende Engine")
+        if settings.get("cloud"):
+            run_cloud(
+                settings, client, model, use, threshold, max_tokens, repeats,
+                load_contexts, cache_type_kv, want_iq, steps,
+            )
+            return
         log("plan " + ", ".join(setting_label(item) for item in variants))
         for index, variant in enumerate(variants, start=1):
             if stop_requested():
@@ -1637,6 +2261,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             self._save_config(payload)
             return
+        if path == "/api/settings/search":
+            self._search_settings(payload)
+            return
         if path == "/api/test/start":
             self._start(payload)
             return
@@ -1697,6 +2324,27 @@ class Handler(BaseHTTPRequestHandler):
             return
         use, skip = classify_engines(catalog, model, tag)
         self._json({"ok": True, "format": weight_format(model), "use": use, "skip": skip})
+
+    def _search_settings(self, payload: dict) -> None:
+        model = str(payload.get("model") or "").strip()
+        if not model:
+            self._json({"error": "bad_request", "detail": "model missing"}, 400)
+            return
+        hardware = read_hardware()
+        text, sources = gather_sources(model, hardware)
+        llm: dict = {}
+        if text and not job_busy():
+            try:
+                cfg = load_config()
+                client = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "")
+                llm = ask_loaded(client, hardware, text)
+            except Exception:  # noqa: BLE001
+                llm = {}
+        advice = advise_settings(model, hardware, text, llm)
+        if sources:
+            advice["note"] += ". Quellen: " + ", ".join(sources)
+        advice["sources"] = sources
+        self._json(advice)
 
     def _save_config(self, payload: dict) -> None:
         cfg = load_config()
@@ -1994,6 +2642,41 @@ def self_test() -> int:
     assert parse_version("1.2.2") == (1, 2, 2)
     assert parse_version("1.10.0") > parse_version("1.2.2")
     assert not (parse_version("1.2.2") > parse_version("1.2.2"))
+    card = "Recommended context length: 32k. KV cache q8_0. MTP draft tokens 2. num_hidden_layers: 40. 40 moe layers."
+    parsed = parse_settings_text(card)
+    assert parsed["context"] == 32768, parsed
+    assert parsed["cache_type_kv"] == "q8_0"
+    assert parsed["speculative_type"] == "mtp"
+    assert parsed["draft"] == 2
+    assert parsed["n_layers"] == 40 and parsed["n_moe_layers"] == 40
+    hw = {"gpu": "RTX", "vram_mib": 12282, "ram_mib": 65536}
+    advice = advise_settings("org/Foo-35B-GGUF:Q6_K", hw, card, {})
+    assert advice["placement"]["gpu_memory_mode"] == "manual", advice["placement"]
+    assert advice["placement"]["n_cpu_moe"] > 0
+    assert advice["steps"] == [8192, 16384, 32768, 65536], advice["steps"]
+    assert 262144 not in advice["steps"]
+    assert fit_placement(12282, 4.2, 32, 0)["gpu_memory_mode"] == "auto"
+    weight = estimate_weight_gib("org/Foo-35B-GGUF:Q6_K")
+    assert weight and 25 < weight < 32, weight
+    assert estimate_weight_gib("org/Foo-30B-A3B-GGUF:Q4_K_M") > 10
+    cands = cloud_candidates(advice, [{"engine": "llama.cpp", "name": "llama.cpp", "version": "b1"}], "gguf")
+    assert 2 <= len(cands) <= 4, len(cands)
+    assert any(item["speculative_type"] == "off" for item in cands)
+    assert any(item["gpu_memory_mode"] == "auto" for item in cands)
+    manual = next(item for item in cands if item["gpu_memory_mode"] == "manual")
+    auto = next(item for item in cands if item["gpu_memory_mode"] == "auto")
+    assert variant_key({**manual, "model": "org/Foo-35B-GGUF:Q6_K"}) != variant_key({
+        **auto, "model": "org/Foo-35B-GGUF:Q6_K",
+        "speculative_type": manual["speculative_type"],
+        "spec_draft_n_max": manual["spec_draft_n_max"],
+    })
+    assert clean_advice(
+        {"model": "org/Foo", "steps": [262144, 8192], "placement": {"gpu_memory_mode": "manual", "gpu_layers": 999, "n_cpu_moe": 1}},
+        "org/Foo",
+    )["placement"]["gpu_memory_mode"] == "auto"
+    kept = clean_advice({"model": "org/Foo", "steps": [262144, 8192], "speculative_type": "mtp", "draft": 2}, "org/Foo")
+    assert kept["steps"] == [8192]
+    assert parse_llm_json('{"context": 8192, "n_layers": 32, "n_moe_layers": null}')["n_layers"] == 32
     print("self-test ok")
     return 0
 
