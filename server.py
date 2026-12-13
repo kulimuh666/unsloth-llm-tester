@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Unsloth LLM Tester — drives Unsloth. Loads no model of its own.
 
-Finds the largest filled context whose decode speed stays at or above
-90% of the filled-8k baseline. Each step is saved, including the first
-step under the threshold and any out-of-memory failure.
+Compares installed engines and decode settings (MTP on/off, n_draft).
+The knee is the largest filled context still at or above 50% of the
+filled-8k baseline. Intelligence runs only for the fastest setting,
+unless the user picks more rows. Engines that are not installed are skipped.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 import threading
 import time
@@ -20,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HOST = "127.0.0.1"
 PORT = 8792
 APP = "Unsloth LLM Tester"
@@ -35,8 +37,28 @@ STEP_LABEL = {
     262144: "256k",
     524288: "512k",
 }
-KV_CHOICES = {"", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f32"}
+DRAFT_MODES = {"mtp", "mtp+ngram", "dspark", "dflash"}
+SPEC_MODES = ("off", "mtp", "ngram", "mtp+ngram")
+BENCH = [
+    {"id": "mul", "prompt": "Reply with only the number. What is 17 times 19?", "ok": ["323"]},
+    {"id": "sub", "prompt": "Reply with only the number. What is 100 minus 37?", "ok": ["63"]},
+    {"id": "prec", "prompt": "Reply with only the number. What is 2+2*3?", "ok": ["8"]},
+    {"id": "sq", "prompt": "Reply with only the number. What is 7 squared?", "ok": ["49"]},
+    {"id": "pct", "prompt": "Reply with only the number. What is 15 percent of 80?", "ok": ["12"]},
+    {"id": "div", "prompt": "Reply with only the number. What is 9/3+1?", "ok": ["4"]},
+    {"id": "prime", "prompt": "Reply with only the number. What is the next prime after 13?", "ok": ["17"]},
+    {"id": "first", "prompt": "Reply with only the number. What is the first prime number?", "ok": ["2"]},
+    {"id": "tri", "prompt": "Reply with only the number. def f(n): return n*(n+1)//2. What is f(10)?", "ok": ["55"]},
+    {"id": "letters", "prompt": "Reply with only the number. How many letters are in the word benchmark?", "ok": ["9"]},
+    {"id": "logic", "prompt": "All bloops are razzes and all razzes are lazzes. Are all bloops lazzes? Reply yes or no.", "ok": ["yes"]},
+    {"id": "and", "prompt": "Reply with only true or false. What is true and false?", "ok": ["false"]},
+    {"id": "city", "prompt": "Reply with only the city name. What is the capital of France?", "ok": ["paris"]},
+    {"id": "rev", "prompt": "Reply with only the reversed word. Reverse the word stop.", "ok": ["pots"]},
+    {"id": "cmp", "prompt": "Reply with only the larger value. Which is larger, 0.5 or 0.45?", "ok": ["0.5", "0.50"]},
+    {"id": "json", "prompt": "Reply with only the number. In {\"a\": 1}, what is a?", "ok": ["1"]},
+]
 QUANT_PREFIXES = ("Q2", "Q3", "Q4", "Q5", "Q6", "Q8", "IQ", "F16", "F32", "BF16", "MXFP")
+KV_CHOICES = {"", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "f32"}
 UNIT = "alpha bravo charlie delta echo foxtrot golf hotel india juliet. "
 
 ROOT = Path(__file__).resolve().parent
@@ -129,10 +151,23 @@ def save_results(data: dict) -> None:
 
 
 def upsert_run(run: dict) -> None:
+    """Replace the row with the same model and settings. A retest updates it."""
     data = load_results()
-    runs = [r for r in data["runs"] if r.get("id") != run.get("id")]
-    runs.append(run)
-    runs.sort(key=lambda r: r.get("started") or "", reverse=True)
+    key = variant_key(run)
+    run["key"] = key
+    runs = []
+    placed = False
+    for old in data["runs"]:
+        if variant_key(old) == key:
+            if not placed:
+                run["id"] = old.get("id") or run.get("id")
+                runs.append(run)
+                placed = True
+            continue
+        runs.append(old)
+    if not placed:
+        runs.append(run)
+    runs.sort(key=lambda item: item.get("started") or "", reverse=True)
     save_results({"runs": runs})
 
 
@@ -210,6 +245,145 @@ def same_model(a: str, b: str) -> bool:
     lr, _ = split_model(left)
     rr, _ = split_model(right)
     return lr == rr or lr == right or rr == left
+
+
+def weight_format(model_id: str) -> str:
+    low = (model_id or "").lower()
+    if "gguf" in low:
+        return "gguf"
+    if "exl3" in low:
+        return "exl3"
+    if ":" in (model_id or ""):
+        variant = model_id.rsplit(":", 1)[-1]
+        if looks_quant(variant):
+            return "gguf"
+    return "safetensors"
+
+
+def canonical_engine(engine: str, model: str) -> str:
+    eid = (engine or "").strip().lower()
+    if weight_format(model) == "gguf" and eid in ("", "auto", "strata"):
+        return "gguf"
+    return eid or "auto"
+
+
+def variant_key(run: dict) -> str:
+    model = (run.get("model") or "").strip().lower()
+    engine = canonical_engine(run.get("engine") or "", model)
+    spec = (run.get("speculative_type") or "off").strip().lower()
+    draft = ""
+    if spec in DRAFT_MODES and run.get("spec_draft_n_max") not in (None, ""):
+        draft = str(int(run["spec_draft_n_max"]))
+    kv = run.get("cache_type_kv") or ""
+    return "|".join((model, engine, spec, draft, kv))
+
+
+def setting_label(run: dict) -> str:
+    spec = (run.get("speculative_type") or "off").strip().lower()
+    if spec in DRAFT_MODES and run.get("spec_draft_n_max") not in (None, ""):
+        spec = f"{spec} n={int(run['spec_draft_n_max'])}"
+    name = run.get("engine_name") or run.get("engine") or "auto"
+    return f"{name} · {spec}"
+
+
+def classify_engines(catalog: list, model_id: str) -> tuple[list[dict], list[dict]]:
+    """Keep installed engines that can read this weight. Skip the rest."""
+    fmt = weight_format(model_id)
+    use: list[dict] = []
+    skip: list[dict] = []
+    for eng in catalog or []:
+        eid = str(eng.get("engine") or "")
+        brief = {
+            "engine": eid,
+            "name": eng.get("name") or eid,
+            "formats": list(eng.get("formats") or []),
+        }
+        formats = [str(item).lower() for item in brief["formats"]]
+        if not eng.get("installed"):
+            skip.append({**brief, "reason": "not_installed"})
+            continue
+        if fmt not in formats:
+            skip.append({**brief, "reason": "format"})
+            continue
+        use.append({**brief, "installed": True})
+    if fmt == "gguf" and not use:
+        use.append({"engine": "auto", "name": "auto", "formats": ["gguf"], "installed": True})
+    return use, skip
+
+
+def build_variants(modes: list, drafts: list, engines: list, fmt: str) -> list[dict]:
+    chosen = [m for m in modes if m in SPEC_MODES] or ["off"]
+    draft_ns: list[int] = []
+    for raw in drafts or []:
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n <= 16 and n not in draft_ns:
+            draft_ns.append(n)
+    if not draft_ns:
+        draft_ns = [2]
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for eng in engines:
+        eid = str(eng.get("engine") or "auto")
+        speculative_ok = fmt == "gguf" and eid in ("strata", "auto", "")
+        plan: list[tuple[str, int | None]] = []
+        if speculative_ok:
+            for mode in chosen:
+                if mode in DRAFT_MODES:
+                    for n in draft_ns:
+                        plan.append((mode, n))
+                else:
+                    plan.append((mode, None))
+        else:
+            plan.append(("off", None))
+        for mode, n in plan:
+            marker = (eid, mode, n)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            out.append({
+                "engine": eid,
+                "engine_name": eng.get("name") or eid,
+                "load_engine": eid if eid in ("vllm", "sglang", "tabbyapi") else None,
+                "speculative_type": mode,
+                "spec_draft_n_max": n,
+            })
+    return out
+
+
+def fastest_runs(runs: list[dict]) -> list[dict]:
+    """The fastest row, plus any other within 2% of it."""
+    scored = []
+    for run in runs:
+        speed = run.get("baseline_decode_tps")
+        if not isinstance(speed, (int, float)) or speed <= 0:
+            continue
+        if run.get("status") not in ("done", "ok"):
+            continue
+        scored.append(run)
+    if not scored:
+        return []
+    best = max(float(run["baseline_decode_tps"]) for run in scored)
+    return [run for run in scored if float(run["baseline_decode_tps"]) >= best * 0.98]
+
+
+def answer_ok(text: str, expects: list[str]) -> bool:
+    compact = re.sub(r"\s+", " ", (text or "").strip().lower().replace(",", "."))
+    for exp in expects:
+        token = exp.lower()
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", token):
+            if re.search(rf"(?<![\d.]){re.escape(token)}(?!\d)(?!\.\d)", compact):
+                return True
+        elif token in compact:
+            return True
+    return False
+
+
+def runs_for_keys(runs: list[dict], keys: list[str]) -> list[dict]:
+    wanted = {str(key) for key in keys}
+    return [run for run in runs if run.get("key") in wanted or run.get("id") in wanted]
 
 
 def clean_url(url: str) -> str:
@@ -358,6 +532,21 @@ class Unsloth:
                 )
         return rows
 
+    def engines(self) -> list:
+        try:
+            code, data, text = self.get_json("/api/engines", timeout=20)
+        except UnslothError:
+            return []
+        if code == 404:
+            return []
+        if code >= 400:
+            raise UnslothError("engines", (text or "")[:300])
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            return data.get("engines") or data.get("data") or []
+        return []
+
     def props_n_ctx(self) -> int | None:
         for path in ("/v1/props", "/props"):
             try:
@@ -389,7 +578,15 @@ class Unsloth:
                     return int(data[key])
         return None
 
-    def load(self, model: str, context: int, cache_type_kv: str) -> None:
+    def load(
+        self,
+        model: str,
+        context: int,
+        cache_type_kv: str,
+        speculative_type: str | None = None,
+        spec_draft_n_max: int | None = None,
+        engine: str | None = None,
+    ) -> None:
         repo, variant = split_model(model)
         body = {
             "model_path": repo,
@@ -401,6 +598,12 @@ class Unsloth:
             body["gguf_variant"] = variant
         if cache_type_kv in KV_CHOICES and cache_type_kv:
             body["cache_type_kv"] = cache_type_kv
+        if engine in ("vllm", "sglang", "tabbyapi"):
+            body["engine"] = engine
+        if speculative_type:
+            body["speculative_type"] = speculative_type
+        if spec_draft_n_max and speculative_type in DRAFT_MODES:
+            body["spec_draft_n_max"] = int(spec_draft_n_max)
         code, data, text = self.post_json("/api/inference/load", body, timeout=1200)
         detail = text[:800]
         if isinstance(data, dict) and data.get("error"):
@@ -505,6 +708,7 @@ class Unsloth:
             "ttft_ms": ttft_ms,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            "text": "".join(parts),
         }
 
     @staticmethod
@@ -648,7 +852,337 @@ def measure_filled(client: Unsloth, model_id: str, prompt: str, max_tokens: int)
         return client.complete(model_id, shorter, max_tokens, timeout=3600)
 
 
+def load_watched(
+    client: Unsloth,
+    model: str,
+    context: int,
+    cache_type_kv: str,
+    speculative_type: str | None,
+    spec_draft_n_max: int | None,
+    engine: str | None,
+    label: str,
+) -> str:
+    stop_beat = threading.Event()
+    started = time.time()
+
+    def beat() -> None:
+        while not stop_beat.wait(2):
+            set_job(phase="load", message=f"{label}  {int(time.time() - started)}s")
+
+    set_job(phase="load", message=label)
+    log(label)
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        client.load(model, context, cache_type_kv, speculative_type, spec_draft_n_max, engine)
+        return wait_until_loaded(client, model)
+    finally:
+        stop_beat.set()
+
+
+def engine_for_load(run: dict) -> str | None:
+    eid = str(run.get("load_engine") or run.get("engine") or "").lower()
+    if eid in ("vllm", "sglang", "tabbyapi"):
+        return eid
+    return None
+
+
+def score_intelligence(client: Unsloth, run: dict) -> None:
+    label = f"Intelligenz {setting_label(run)}"
+    loaded = load_watched(
+        client,
+        run["model"],
+        8192,
+        run.get("cache_type_kv") or "",
+        run.get("speculative_type") or "off",
+        run.get("spec_draft_n_max"),
+        engine_for_load(run),
+        f"{label} load",
+    )
+    correct = 0
+    items = []
+    for index, question in enumerate(BENCH, start=1):
+        if stop_requested():
+            raise Cancelled()
+        set_job(phase="intelligence", message=f"{label} {index}/{len(BENCH)}", run=run)
+        ok = False
+        try:
+            row = client.complete(loaded, question["prompt"], 32, timeout=180)
+            ok = answer_ok(row.get("text") or "", question["ok"])
+        except UnslothError as exc:
+            log(f"bench {question['id']}: {exc.detail[:120]}")
+        correct += int(ok)
+        items.append({"id": question["id"], "ok": ok})
+    total = len(items)
+    run["intelligence"] = {
+        "correct": correct,
+        "total": total,
+        "pct": round(100.0 * correct / total, 1) if total else None,
+        "at": now_iso(),
+    }
+    log(f"intelligence {setting_label(run)} {correct}/{total}")
+
+
+def finish_variant(run: dict) -> None:
+    knee, _base = compute_knee(run["steps"], float(run["threshold"]))
+    run["knee_context"] = knee
+    run["knee_decode_tps"] = next(
+        (step.get("decode_tps") for step in run["steps"] if step.get("context") == knee),
+        None,
+    )
+    if run.get("status") == "running":
+        if not run.get("baseline_decode_tps") and any(step.get("status") == "oom" for step in run["steps"]):
+            run["status"] = "oom"
+        elif not run.get("baseline_decode_tps") and any(step.get("status") == "error" for step in run["steps"]):
+            run["status"] = "error"
+        else:
+            run["status"] = "done"
+    run["finished"] = now_iso()
+    run["key"] = variant_key(run)
+    upsert_run(run)
+
+
+def walk_ladder(
+    client: Unsloth,
+    run: dict,
+    steps: list[int],
+    max_tokens: int,
+    repeats: int,
+    cache_type_kv: str,
+    prefix: str,
+    reload: bool = True,
+) -> None:
+    rate = calibrate(client)
+    baseline = None
+    loaded_id = run["model"]
+    if not reload:
+        try:
+            loaded_id = client.loaded_id() or ""
+        except UnslothError as exc:
+            run["status"] = "error"
+            run["note"] = exc.detail[:300]
+            return
+        if not loaded_id:
+            run["status"] = "error"
+            run["note"] = "kein Modell geladen"
+            return
+    for context in steps:
+        if stop_requested():
+            run["status"] = "cancelled"
+            raise Cancelled()
+        if reload:
+            label = f"{prefix} load {fmt_ctx(context)}"
+            try:
+                loaded_id = load_watched(
+                    client,
+                    run["model"],
+                    context,
+                    cache_type_kv,
+                    run.get("speculative_type") or "off",
+                    run.get("spec_draft_n_max"),
+                    engine_for_load(run),
+                    label,
+                )
+            except UnslothError as exc:
+                status = "oom" if is_oom(exc.detail) else "error"
+                run["steps"].append({"context": context, "status": status, "error": exc.detail[:300]})
+                run["note"] = exc.detail[:300]
+                log(f"{fmt_ctx(context)} {status}")
+                break
+        run["max_fit"] = context
+        run["loaded_id"] = loaded_id
+        set_job(phase="measure", message=f"{prefix} {fmt_ctx(context)}", run=run)
+        prompt = build_prompt(max(32, context - max_tokens - 256), rate)
+        samples: list[float] = []
+        last = None
+        try:
+            client.complete(loaded_id, "Say hi in one word.", 8, timeout=180)
+            for _ in range(repeats):
+                if stop_requested():
+                    run["status"] = "cancelled"
+                    raise Cancelled()
+                last = client.complete(loaded_id, prompt, max_tokens, timeout=max(180, max_tokens * 3))
+                if last.get("decode_tps") is not None:
+                    samples.append(float(last["decode_tps"]))
+        except UnslothError as exc:
+            status = "oom" if is_oom(exc.detail) else "error"
+            run["steps"].append({"context": context, "status": status, "error": exc.detail[:300]})
+            run["note"] = exc.detail[:300]
+            log(f"{fmt_ctx(context)} {status}")
+            break
+        if not samples or last is None:
+            run["steps"].append({"context": context, "status": "error", "error": "no decode"})
+            run["note"] = "no decode"
+            break
+        decode = median(samples)
+        run["steps"].append(
+            {
+                "context": context,
+                "status": "measured",
+                "decode_tps": round(decode, 3),
+                "samples": [round(item, 3) for item in samples],
+                "prefill_tps": last.get("prefill_tps"),
+                "ttft_ms": last.get("ttft_ms"),
+                "prompt_tokens": last.get("prompt_tokens"),
+            }
+        )
+        if baseline is None:
+            baseline = decode
+            run["baseline_decode_tps"] = round(baseline, 3)
+            log(f"{fmt_ctx(context)} {decode:.2f} t/s baseline")
+            continue
+        if decode < float(run["threshold"]) * baseline:
+            run["note"] = f"below {float(run['threshold']):.0%} at {fmt_ctx(context)}"
+            log(run["note"])
+            break
+        log(f"{fmt_ctx(context)} {decode:.2f} t/s")
+
+
+def run_selected_benchmark(settings: dict) -> None:
+    keys = [str(key) for key in (settings.get("benchmark_keys") or [])]
+    runs = runs_for_keys(load_results()["runs"], keys)
+    if not runs:
+        set_job(status="error", phase="error", message="keine Zeile gewählt")
+        return
+    cfg = load_config()
+    client = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "")
+    try:
+        for index, run in enumerate(runs, start=1):
+            if stop_requested():
+                set_job(status="cancelled", phase="cancelled", message="stopped", run=run)
+                return
+            set_job(
+                status="running",
+                phase="intelligence",
+                message=f"Intelligenz {index}/{len(runs)} {setting_label(run)}",
+                run=run,
+            )
+            score_intelligence(client, run)
+            upsert_run(run)
+        set_job(status="done", phase="done", message="Intelligenztest fertig", run=runs[-1])
+    except Cancelled:
+        set_job(status="cancelled", phase="cancelled", message="stopped")
+    except Exception as exc:  # noqa: BLE001
+        log(traceback.format_exc().strip())
+        set_job(status="error", phase="error", message=str(exc)[:200])
+
+
 def run_job(settings: dict) -> None:
+    if settings.get("benchmark_keys"):
+        run_selected_benchmark(settings)
+        return
+    model = str(settings.get("model") or "").strip()
+    if not model:
+        set_job(status="error", phase="error", message="kein Modell")
+        return
+    raw_steps = settings.get("steps") or [8192, 16384, 32768, 65536, 131072]
+    steps = sorted({int(step) for step in raw_steps if int(step) >= 512})
+    if not steps:
+        set_job(status="error", phase="error", message="keine Stufen")
+        return
+    threshold = min(0.99, max(0.2, float(settings.get("threshold") or 0.5)))
+    max_tokens = min(512, max(16, int(settings.get("max_tokens") or 128)))
+    repeats = min(5, max(1, int(settings.get("repeats") or 2)))
+    load_contexts = bool(settings.get("load_contexts", True))
+    cache_type_kv = str(settings.get("cache_type_kv") or "")
+    if cache_type_kv not in KV_CHOICES:
+        cache_type_kv = ""
+    modes = settings.get("modes") or ["off"]
+    drafts = settings.get("drafts") if "drafts" in settings else [2, 4, 8]
+    want_iq = bool(settings.get("intelligence"))
+    cfg = load_config()
+    client = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "")
+    produced: list[dict] = []
+    try:
+        catalog: list = []
+        try:
+            catalog = client.engines()
+        except UnslothError as exc:
+            log(f"engines nicht lesbar: {exc.detail[:160]}")
+        use, skip = classify_engines(catalog, model)
+        requested = settings.get("engines")
+        if isinstance(requested, list):
+            wanted = {str(item).lower() for item in requested}
+
+            def matches(eng: dict) -> bool:
+                eid = str(eng.get("engine") or "").lower()
+                if eid in wanted:
+                    return True
+                return eid in ("auto", "strata") and bool(wanted & {"auto", "strata", "gguf"})
+
+            chosen = [eng for eng in use if matches(eng)]
+            if not chosen:
+                raise UnslothError("no_engine", "keine passende Engine")
+            use = chosen
+        for item in skip:
+            log(f"skip engine {item.get('engine')}: {item.get('reason')}")
+        variants = build_variants(list(modes), list(drafts or []), use, weight_format(model))
+        if not variants:
+            raise UnslothError("no_engine", "keine passende Engine")
+        log("plan " + ", ".join(setting_label(item) for item in variants))
+        for index, variant in enumerate(variants, start=1):
+            if stop_requested():
+                set_job(status="cancelled", phase="cancelled", message="stopped")
+                return
+            run = {
+                "id": f"{time.strftime('%Y%m%d-%H%M%S')}-{index}",
+                "model": model,
+                "started": now_iso(),
+                "status": "running",
+                "threshold": threshold,
+                "max_tokens": max_tokens,
+                "repeats": repeats,
+                "load_contexts": load_contexts,
+                "cache_type_kv": cache_type_kv,
+                "steps": [],
+                "max_fit": None,
+                "baseline_decode_tps": None,
+                "knee_context": None,
+                "knee_decode_tps": None,
+                "note": "",
+                "engine": variant["engine"],
+                "engine_name": variant["engine_name"],
+                "load_engine": variant.get("load_engine"),
+                "speculative_type": variant["speculative_type"],
+                "spec_draft_n_max": variant["spec_draft_n_max"],
+            }
+            run["key"] = variant_key(run)
+            prefix = f"{index}/{len(variants)} {setting_label(run)}"
+            set_job(status="running", phase="load", message=prefix, run=run)
+            if load_contexts:
+                walk_ladder(client, run, steps, max_tokens, repeats, cache_type_kv, prefix)
+            else:
+                run["note"] = "ohne Neuladen"
+                walk_ladder(client, run, steps[:1], max_tokens, repeats, cache_type_kv, prefix, reload=False)
+            finish_variant(run)
+            produced.append(run)
+        if want_iq and not stop_requested():
+            for run in fastest_runs(produced):
+                score_intelligence(client, run)
+                upsert_run(run)
+        best = fastest_runs(produced)
+        if best:
+            top = best[0]
+            message = f"schnellste {setting_label(top)} {top.get('baseline_decode_tps')} t/s"
+            iq = top.get("intelligence") or {}
+            if iq:
+                message += f", Intelligenz {iq.get('correct')}/{iq.get('total')}"
+        else:
+            message = produced[-1].get("note") if produced else "fertig"
+        set_job(status="done", phase="done", message=message or "fertig", run=produced[-1] if produced else None)
+    except Cancelled:
+        if produced:
+            produced[-1]["status"] = "cancelled"
+            finish_variant(produced[-1])
+        set_job(status="cancelled", phase="cancelled", message="stopped", run=produced[-1] if produced else None)
+    except UnslothError as exc:
+        log(f"{exc.code}: {exc.detail[:300]}")
+        set_job(status="error", phase="error", message=exc.detail[:200])
+    except Exception as exc:  # noqa: BLE001
+        log(traceback.format_exc().strip())
+        set_job(status="error", phase="error", message=str(exc)[:200])
+
+
+def _legacy_run_job(settings: dict) -> None:
     cfg = load_config()
     model = (settings.get("model") or "").strip()
     if not model:
@@ -944,6 +1478,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             self._models()
             return
+        if path == "/api/engines":
+            self._engines()
+            return
         if path == "/api/test/status":
             self._json(public_job())
             return
@@ -965,6 +1502,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/test/start":
             self._start(payload)
             return
+        if path == "/api/benchmark/start":
+            keys = payload.get("keys") or []
+            if not isinstance(keys, list) or not keys:
+                self._json({"error": "bad_request", "detail": "keys missing"}, 400)
+                return
+            self._start({"benchmark_keys": [str(key) for key in keys]})
+            return
         if path == "/api/test/stop":
             request_stop()
             self._json({"ok": True})
@@ -985,6 +1529,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "bad_url", "detail": str(exc), "models": []}, 400)
             return
         self._json({"models": rows})
+
+    def _engines(self) -> None:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        model = (query.get("model") or [""])[0]
+        cfg = load_config()
+        try:
+            catalog = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "").engines()
+        except UnslothError as exc:
+            self._json({"error": exc.code, "detail": exc.detail, "use": [], "skip": []}, 502)
+            return
+        use, skip = classify_engines(catalog, model)
+        self._json({"ok": True, "format": weight_format(model), "use": use, "skip": skip})
 
     def _save_config(self, payload: dict) -> None:
         cfg = load_config()
@@ -1019,8 +1575,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def _delete(self, payload: dict) -> None:
         run_id = str(payload.get("id") or "")
+        key = str(payload.get("key") or "")
         data = load_results()
-        data["runs"] = [r for r in data["runs"] if r.get("id") != run_id]
+
+        def keep(run: dict) -> bool:
+            if run_id and run.get("id") == run_id:
+                return False
+            if key and run.get("key") == key:
+                return False
+            return True
+
+        data["runs"] = [run for run in data["runs"] if keep(run)]
         save_results(data)
         self._json({"ok": True})
 
@@ -1095,6 +1660,44 @@ def self_test() -> int:
         0.9,
     )
     assert knee == 8192 and base == 40
+    use, skip = classify_engines(
+        [
+            {"engine": "vllm", "name": "vLLM", "installed": False, "formats": ["safetensors"]},
+            {"engine": "sglang", "name": "SGLang", "installed": False, "formats": ["safetensors"]},
+            {"engine": "strata", "name": "Strata", "installed": True, "formats": ["gguf"]},
+            {"engine": "tabbyapi", "name": "ExLlamaV3", "installed": False, "formats": ["exl3", "safetensors"]},
+        ],
+        "freak/Cyber-GGUF:Q6_K",
+    )
+    assert [item["engine"] for item in use] == ["strata"], use
+    assert {item["engine"] for item in skip} == {"vllm", "sglang", "tabbyapi"}
+    assert all(item["reason"] == "not_installed" for item in skip)
+    variants = build_variants(["off", "mtp"], [2, 4], use, "gguf")
+    assert [(item["speculative_type"], item["spec_draft_n_max"]) for item in variants] == [
+        ("off", None),
+        ("mtp", 2),
+        ("mtp", 4),
+    ]
+    safe_use, safe_skip = classify_engines(
+        [
+            {"engine": "vllm", "name": "vLLM", "installed": True, "formats": ["safetensors"]},
+            {"engine": "strata", "name": "Strata", "installed": True, "formats": ["gguf"]},
+        ],
+        "org/model",
+    )
+    assert [item["engine"] for item in safe_use] == ["vllm"]
+    assert safe_skip[0]["reason"] == "format"
+    assert len(build_variants(["off", "mtp"], [2, 4], safe_use, "safetensors")) == 1
+    assert answer_ok("The answer is 323.", ["323"])
+    assert not answer_ok("3230", ["323"])
+    picked = fastest_runs(
+        [
+            {"baseline_decode_tps": 40, "status": "done", "key": "a"},
+            {"baseline_decode_tps": 39.5, "status": "done", "key": "b"},
+            {"baseline_decode_tps": 20, "status": "done", "key": "c"},
+        ]
+    )
+    assert [item["key"] for item in picked] == ["a", "b"]
 
     class Fake(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
@@ -1204,14 +1807,22 @@ def self_test() -> int:
             }
         )
         run = load_results()["runs"][0]
-        assert run["max_fit"] == 65536, run
+        assert run["max_fit"] == 32768, run
         assert run["knee_context"] == 8192, run
         statuses = {step["context"]: step["status"] for step in run["steps"]}
         assert statuses[8192] == "ok", statuses
         assert statuses[32768] == "below", statuses
-        assert statuses[262144] == "oom", statuses
         assert 65536 not in statuses, statuses
+        assert 262144 not in statuses, statuses
         assert run["status"] == "done", run["status"]
+        assert run["speculative_type"] == "off"
+        assert "intelligence" not in run
+        first_id = run["id"]
+        upsert_run({**run, "note": "replaced", "baseline_decode_tps": 41})
+        again = load_results()["runs"]
+        assert len(again) == 1, again
+        assert again[0]["id"] == first_id
+        assert again[0]["note"] == "replaced"
     finally:
         ROOT = old
         httpd.shutdown()

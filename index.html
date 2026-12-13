@@ -61,6 +61,8 @@
   .bad { color: var(--bad); }
   .muted { color: var(--muted); }
   #results { min-height: 88px; overflow-x: auto; }
+  #chart-wrap { min-height: 280px; }
+  canvas { width: 100%; height: 260px; display: block; background: transparent; }
   #help { min-height: 120px; }
   #help p { margin: 0 0 8px; }
   .warnbox { color: var(--warn); min-height: 18px; }
@@ -118,7 +120,7 @@
     <div class="row">
       <div>
         <label data-i18n="threshold"></label>
-        <input id="threshold" type="number" min="50" max="99" value="90">
+        <input id="threshold" type="number" min="20" max="95" value="50">
       </div>
       <div>
         <label data-i18n="kv"></label>
@@ -129,6 +131,22 @@
           <option value="q4_0">q4_0</option>
         </select>
       </div>
+    </div>
+    <p class="sub" data-i18n="enginesTitle"></p>
+    <div class="checks" id="engines"></div>
+    <p class="muted" id="engine-skip"></p>
+    <p class="sub" data-i18n="modesTitle"></p>
+    <div class="checks" id="modes">
+      <label><input type="checkbox" value="off" checked> <span data-i18n="modeOff"></span></label>
+      <label><input type="checkbox" value="mtp" checked> MTP</label>
+      <label><input type="checkbox" value="ngram"> Ngram</label>
+      <label><input type="checkbox" value="mtp+ngram"> MTP+Ngram</label>
+    </div>
+    <p class="sub" data-i18n="draftsTitle"></p>
+    <div class="checks" id="drafts">
+      <label><input type="checkbox" value="2" checked> n=2</label>
+      <label><input type="checkbox" value="4" checked> n=4</label>
+      <label><input type="checkbox" value="8" checked> n=8</label>
     </div>
     <div class="checks">
       <label><input id="load-contexts" type="checkbox" checked> <span data-i18n="loadContexts"></span></label>
@@ -149,6 +167,12 @@
 
   <section id="results">
     <h2 data-i18n="results"></h2>
+    <div id="chart-wrap"><canvas id="chart" width="1000" height="260"></canvas></div>
+    <p class="muted" id="chart-empty"></p>
+    <div class="bar">
+      <button type="button" id="bench" data-i18n="bench"></button>
+    </div>
+    <p class="muted" id="bench-note" data-i18n="benchNote"></p>
     <div id="table-wrap"></div>
   </section>
 
@@ -156,14 +180,18 @@
     <h2 data-i18n="helpTitle"></h2>
     <div id="help-de">
       <p>Die App lädt kein eigenes Modell. Sie steuert nur Unsloth: Modell wählen, Kontext laden, Prompt füllen, Tokens/s messen, Ergebnis speichern.</p>
-      <p>Basis ist der Median aus zwei Läufen bei gefülltem 8k-Kontext, nach einem verworfenen Warmup. Danach werden die angehakten Stufen gefüllt. Die höchste Stufe mit mindestens 90&nbsp;% der Basis-Decode-Rate ist das Knie. Die erste Stufe darunter wird gespeichert, dann Stopp. Out-of-Memory ist ein Ergebnis, keine 0 Tokens/s.</p>
+      <p>Basis ist der Median aus zwei Läufen bei gefülltem 8k-Kontext, nach einem verworfenen Warmup. Danach werden die angehakten Stufen gefüllt. Die höchste Stufe mit mindestens der Schwelle (Standard 50&nbsp;%) der Basis-Decode-Rate ist das Knie. Die erste Stufe darunter wird gespeichert, dann Stopp. Out-of-Memory ist ein Ergebnis, keine 0 Tokens/s.</p>
+      <p>Der Test vergleicht installierte Engines und MTP an/aus mit n_draft. Nicht installierte Engines und falsches Format werden übersprungen, nicht als 0 Tokens/s gezählt. Sampling bleibt 0 und wird nicht variiert. Ein erneuter Test derselben Einstellung überschreibt die Zeile.</p>
+      <p>Der Intelligenztest (16 kurze Aufgaben, exakt gewertet) läuft nur für die schnellste Einstellung, bei Gleichstand bis 2&nbsp;% darunter. Weitere Zeilen in der Tabelle anhaken und „Intelligenz für Auswahl“ starten. Nicht auf jeder Kontextstufe und nicht bei 512k.</p>
       <p>„Kontexte laden“ braucht einen vollen API-Key. Ein Key „Inference only“ darf nur listen und chatten. Ohne Laden misst die App das bereits geladene Modell bis zu seinem Kontextfenster.</p>
       <p>256k und 512k sind standardmäßig aus. Ein zu großes Fenster kann die GPU leeren und diesen PC hart neu starten. Vergleichbar sind Spalten mit demselben Kontext, nicht die Knie allein.</p>
       <p>Der Key steht nur in config.json neben der App, nicht im Log und nicht im Git. Ergebnisse: results.json. Log: Unsloth-LLM-Tester.log. Start: Start-Unsloth-LLM-Tester.bat</p>
     </div>
     <div id="help-en" hidden>
       <p>This app loads no model of its own. It only drives Unsloth: pick a model, load a context, fill a prompt, measure tokens/s, save the run.</p>
-      <p>The baseline is the median of two runs at a filled 8k context, after one discarded warmup. Checked steps are filled next. The knee is the largest step still at or above 90% of that decode rate. The first step below is saved, then the run stops. Out of memory is a result, not 0 tokens/s.</p>
+      <p>The baseline is the median of two runs at a filled 8k context, after one discarded warmup. Checked steps are filled next. The knee is the largest step still at or above the threshold (default 50%) of that decode rate. The first step below is saved, then the run stops. Out of memory is a result, not 0 tokens/s.</p>
+      <p>The test compares installed engines and MTP on/off with n_draft. Engines that are not installed, or that cannot read the file, are skipped — not stored as 0 tokens/s. Sampling stays at 0 and is not swept. Retesting the same setting replaces that row.</p>
+      <p>The intelligence set (16 short exact-match questions) runs only for the fastest setting, and for any other within 2%. Tick more rows and use “Intelligence for selection” to add them. Not on every context step, and not at 512k.</p>
       <p>“Load contexts” needs a full API key. An “inference only” key can list and chat, not load. With loading off, the app measures the model already loaded in Unsloth, up to its current context.</p>
       <p>256k and 512k are off by default. A window that does not fit can OOM the GPU and hard-reboot this PC. Compare a context column across models; knees alone are not the same test.</p>
       <p>The key stays in config.json next to the app. It is not written to the log or to git. Results: results.json. Log: Unsloth-LLM-Tester.log. Start: Start-Unsloth-LLM-Tester.bat</p>
@@ -173,7 +201,7 @@
 <script>
 const I18N = {
   de: {
-    tagline: "Kein eigenes Modell. Misst, bis die Decode-Rate unter 90 % der 8k-Basis fällt.",
+    tagline: "Kein eigenes Modell. Sucht die schnellste Engine- und MTP-Einstellung.",
     connect: "Unsloth",
     url: "Adresse",
     key: "API-Key (voll, zum Laden)",
@@ -198,10 +226,22 @@ const I18N = {
     knee: "Knie",
     baseline: "Basis",
     status: "Status",
-    del: "löschen"
+    del: "löschen",
+    enginesTitle: "Engines",
+    modesTitle: "MTP",
+    draftsTitle: "n_draft",
+    modeOff: "ohne MTP",
+    bench: "Intelligenz für Auswahl",
+    benchNote: "Automatisch nur die schnellste Einstellung. Weitere Zeilen unten anhaken.",
+    chart: "Diagramm",
+    iq: "IQ",
+    setting: "Einstellung",
+    skipped: "übersprungen",
+    notInstalled: "nicht installiert",
+    wrongFormat: "falsches Format"
   },
   en: {
-    tagline: "No model of its own. Measures until decode falls below 90% of the 8k baseline.",
+    tagline: "No model of its own. Finds the fastest engine and MTP setting.",
     connect: "Unsloth",
     url: "Address",
     key: "API key (full, required to load)",
@@ -226,7 +266,19 @@ const I18N = {
     knee: "Knee",
     baseline: "Baseline",
     status: "Status",
-    del: "delete"
+    del: "delete",
+    enginesTitle: "Engines",
+    modesTitle: "MTP",
+    draftsTitle: "n_draft",
+    modeOff: "no MTP",
+    bench: "Intelligence for selection",
+    benchNote: "Automatic only for the fastest setting. Tick more rows below.",
+    chart: "Chart",
+    iq: "IQ",
+    setting: "Setting",
+    skipped: "skipped",
+    notInstalled: "not installed",
+    wrongFormat: "wrong format"
   }
 };
 const STEP_ORDER = [8192, 16384, 32768, 65536, 131072, 262144, 524288];
@@ -300,6 +352,7 @@ async function refreshModels() {
     if (current) sel.value = current;
     const loaded = (data.models || []).filter((m) => m.loaded).length;
     status.textContent = (data.models || []).length + " models, " + loaded + " loaded";
+    await loadEngines();
   } catch (err) {
     status.textContent = t("unreachable") + (err.message ? " — " + err.message : "");
   }
@@ -323,9 +376,126 @@ function buildSteps(labels) {
   oomWarn();
 }
 
+function checkedValues(id) {
+  return [...document.querySelectorAll("#" + id + " input:checked")].map((el) => el.value);
+}
+
+function settingText(run) {
+  const spec = run.speculative_type || "off";
+  const draftModes = { mtp: 1, "mtp+ngram": 1, dspark: 1, dflash: 1 };
+  const mode = draftModes[spec] && run.spec_draft_n_max ? spec + " n=" + run.spec_draft_n_max : spec;
+  return (run.engine_name || run.engine || "auto") + " · " + mode;
+}
+
+function chartSet() {
+  const raw = localStorage.getItem("unsloth-chart");
+  if (raw == null) return null;
+  try { return new Set(JSON.parse(raw)); } catch (err) { return new Set(); }
+}
+
+function rowOnChart(run) {
+  const set = chartSet();
+  if (set == null) return true;
+  return set.has(run.key || run.id);
+}
+
+function saveChart(runs) {
+  const on = runs.filter(rowOnChart).map((run) => run.key || run.id);
+  localStorage.setItem("unsloth-chart", JSON.stringify(on));
+}
+
+async function loadEngines() {
+  const box = document.getElementById("engines");
+  const skip = document.getElementById("engine-skip");
+  const model = selectedModel();
+  box.replaceChildren();
+  skip.textContent = "";
+  if (!model) return;
+  const data = await api("/api/engines?model=" + encodeURIComponent(model));
+  (data.use || []).forEach((eng) => {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = eng.engine;
+    input.checked = true;
+    label.appendChild(input);
+    label.appendChild(document.createTextNode(" " + (eng.name || eng.engine)));
+    box.appendChild(label);
+  });
+  const reasons = { not_installed: t("notInstalled"), format: t("wrongFormat") };
+  const lines = (data.skip || []).map((eng) => (eng.name || eng.engine) + " (" + (reasons[eng.reason] || eng.reason) + ")");
+  skip.textContent = lines.length ? t("skipped") + ": " + lines.join(", ") : "";
+}
+
+function drawChart(runs) {
+  const canvas = document.getElementById("chart");
+  const empty = document.getElementById("chart-empty");
+  const wrap = document.getElementById("chart-wrap");
+  const shown = runs.filter(rowOnChart);
+  const series = shown.map((run) => ({
+    label: settingText(run),
+    points: (run.steps || []).filter((step) => step.decode_tps != null && (step.status === "ok" || step.status === "below" || step.status === "measured"))
+      .map((step) => ({ x: step.context, y: step.decode_tps }))
+  })).filter((item) => item.points.length);
+  const css = getComputedStyle(document.body);
+  const w = Math.max(320, wrap.clientWidth || 640);
+  const h = 260;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  canvas.style.width = w + "px";
+  canvas.style.height = h + "px";
+  const g = canvas.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  if (!series.length) {
+    empty.textContent = runs.length ? t("chart") : "";
+    return;
+  }
+  empty.textContent = "";
+  const pad = { l: 44, r: 12, t: 12, b: 28 };
+  const xs = series.flatMap((item) => item.points.map((p) => p.x));
+  const ys = series.flatMap((item) => item.points.map((p) => p.y));
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const maxY = Math.max(...ys) * 1.1 || 1;
+  const xOf = (x) => pad.l + (maxX === minX ? (w - pad.l - pad.r) / 2 : (x - minX) / (maxX - minX) * (w - pad.l - pad.r));
+  const yOf = (y) => h - pad.b - (y / maxY) * (h - pad.t - pad.b);
+  g.strokeStyle = css.getPropertyValue("--line").trim() || "#2a3140";
+  g.fillStyle = css.getPropertyValue("--muted").trim() || "#9aa3b2";
+  g.font = "11px Segoe UI, sans-serif";
+  g.beginPath();
+  g.moveTo(pad.l, pad.t);
+  g.lineTo(pad.l, h - pad.b);
+  g.lineTo(w - pad.r, h - pad.b);
+  g.stroke();
+  g.fillText("0", 8, h - pad.b);
+  g.fillText(String(Math.round(maxY)), 4, pad.t + 8);
+  const colors = ["#7aa2ff", "#7fd99a", "#e6c07b", "#f07178", "#c9a0dc", "#7fdbda"];
+  series.forEach((item, index) => {
+    g.strokeStyle = colors[index % colors.length];
+    g.fillStyle = g.strokeStyle;
+    g.beginPath();
+    item.points.forEach((point, i) => {
+      const x = xOf(point.x), y = yOf(point.y);
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.stroke();
+    item.points.forEach((point) => {
+      g.beginPath();
+      g.arc(xOf(point.x), yOf(point.y), 3, 0, Math.PI * 2);
+      g.fill();
+    });
+    g.fillText(item.label, pad.l + index * 140, 14);
+  });
+  const contexts = [...new Set(xs)].sort((a, b) => a - b);
+  g.fillStyle = css.getPropertyValue("--muted").trim() || "#9aa3b2";
+  contexts.forEach((ctx) => g.fillText(fmtCtx(ctx), xOf(ctx) - 10, h - 8));
+}
+
 function renderResults(data) {
   const wrap = document.getElementById("table-wrap");
   const runs = (data && data.runs) || [];
+  drawChart(runs);
   if (!runs.length) {
     wrap.textContent = "";
     const p = document.createElement("p");
@@ -337,7 +507,7 @@ function renderResults(data) {
   const table = document.createElement("table");
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
-  [ "ID", "Model", t("knee"), t("baseline") ].concat(STEP_ORDER.map(fmtCtx)).concat([ t("status"), "" ]).forEach((name) => {
+  [ t("chart"), t("iq"), t("setting"), "Model", t("knee"), t("baseline"), "IQ" ].concat(STEP_ORDER.map(fmtCtx)).concat([ t("status"), "" ]).forEach((name) => {
     const th = document.createElement("th");
     th.textContent = name;
     hr.appendChild(th);
@@ -355,10 +525,33 @@ function renderResults(data) {
       if (cls) td.className = cls;
       tr.appendChild(td);
     }
-    cell(run.id || "");
+    function boxCell(kind) {
+      const td = document.createElement("td");
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.dataset.kind = kind;
+      input.dataset.key = run.key || run.id || "";
+      if (kind === "chart") input.checked = rowOnChart(run);
+      input.addEventListener("change", () => {
+        if (kind === "chart") {
+          const set = chartSet() || new Set(runs.map((item) => item.key || item.id));
+          const key = run.key || run.id;
+          if (input.checked) set.add(key); else set.delete(key);
+          localStorage.setItem("unsloth-chart", JSON.stringify([...set]));
+          drawChart(runs);
+        }
+      });
+      td.appendChild(input);
+      tr.appendChild(td);
+    }
+    boxCell("chart");
+    boxCell("iq");
+    cell(settingText(run));
     cell(run.model || "");
     cell(run.knee_context ? fmtCtx(run.knee_context) : "–");
     cell(run.baseline_decode_tps != null ? String(run.baseline_decode_tps) : "–");
+    const iq = run.intelligence;
+    cell(iq && iq.total ? iq.correct + "/" + iq.total : "–");
     STEP_ORDER.forEach((n) => {
       const s = byCtx[n];
       if (!s || s.decode_tps == null) cell(s ? s.status : "–", "muted");
@@ -370,7 +563,7 @@ function renderResults(data) {
     btn.type = "button";
     btn.textContent = t("del");
     btn.addEventListener("click", async () => {
-      await api("/api/results/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: run.id }) });
+      await api("/api/results/delete", { method: "POST", headers: { "Content-Type": "application/json" },      body: JSON.stringify({ id: run.id, key: run.key || "" }) });
       loadResults();
     });
     td.appendChild(btn);
@@ -400,6 +593,8 @@ function showRun(job) {
   const running = job.status === "running" || job.status === "stopping";
   document.getElementById("start").disabled = running;
   document.getElementById("stop").disabled = !running;
+  const bench = document.getElementById("bench");
+  if (bench) bench.disabled = running;
 }
 
 async function poll() {
@@ -434,7 +629,11 @@ async function startTest() {
       max_tokens: 128,
       repeats: 2,
       load_contexts: document.getElementById("load-contexts").checked,
-      cache_type_kv: document.getElementById("kv").value
+      cache_type_kv: document.getElementById("kv").value,
+      modes: checkedValues("modes"),
+      drafts: checkedValues("drafts").map(Number),
+      engines: document.querySelector("#engines input") ? checkedValues("engines") : undefined,
+      intelligence: true
     })
   });
   if (pollTimer) clearTimeout(pollTimer);
@@ -450,6 +649,7 @@ async function init() {
   document.getElementById("key").value = cfg.api_key || "";
   buildSteps(cfg.step_labels);
   applyLang();
+  await refreshModels();
   await loadResults();
   poll();
 }
@@ -464,6 +664,22 @@ document.getElementById("start").addEventListener("click", () => startTest().cat
   document.getElementById("progress").textContent = err.message;
 }));
 document.getElementById("stop").addEventListener("click", () => api("/api/test/stop", { method: "POST" }).catch(() => {}));
+document.getElementById("model").addEventListener("change", () => { loadEngines().catch(() => {}); });
+document.getElementById("model-manual").addEventListener("change", () => { loadEngines().catch(() => {}); });
+document.getElementById("bench").addEventListener("click", async () => {
+  const keys = [...document.querySelectorAll("#table-wrap input[data-kind='iq']:checked")].map((el) => el.dataset.key).filter(Boolean);
+  if (!keys.length) {
+    document.getElementById("progress").textContent = t("benchNote");
+    return;
+  }
+  await api("/api/benchmark/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ keys })
+  });
+  if (pollTimer) clearTimeout(pollTimer);
+  poll();
+});
 init().catch((err) => { document.getElementById("conn-status").textContent = err.message; });
 </script>
 </body>
