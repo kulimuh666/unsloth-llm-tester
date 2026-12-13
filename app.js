@@ -524,3 +524,25 @@ init().catch((err) => {
   const status = el("conn-status") || el("bench-status");
   if (status) status.textContent = err.message;
 });
+
+function openNamed(url, name, features) {
+  const win = window.open(url, name, features || "");
+  if (win) win.focus();
+  return win;
+}
+
+document.querySelectorAll("nav a").forEach((a) => {
+  a.addEventListener("click", (event) => {
+    const href = a.getAttribute("href");
+    event.preventDefault();
+    if (href === "/auswertung") {
+      const win = openNamed("/auswertung", "unsloth-auswertung", "width=1200,height=900");
+      if (!win) location.href = "/auswertung";
+      return;
+    }
+    const win = openNamed("/", "unsloth-test");
+    if (!win) location.href = "/";
+  });
+});
+
+window.name = location.pathname === "/auswertung" ? "unsloth-auswertung" : "unsloth-test";
