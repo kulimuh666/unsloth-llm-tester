@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 REPO = "kulimuh666/unsloth-llm-tester"
 GITHUB_URL = f"https://github.com/{REPO}"
 HOST = "127.0.0.1"
@@ -362,8 +362,8 @@ def weight_format(model_id: str) -> str:
 
 def canonical_engine(engine: str, model: str) -> str:
     eid = (engine or "").strip().lower()
-    if weight_format(model) == "gguf" and eid in ("", "auto", "strata"):
-        return "gguf"
+    if weight_format(model) == "gguf" and eid in ("", "auto", "llama.cpp", "llamacpp"):
+        return "llama.cpp"
     return eid or "auto"
 
 
@@ -390,19 +390,35 @@ def setting_label(run: dict) -> str:
     return f"{name} · {spec}"
 
 
-def classify_engines(catalog: list, model_id: str) -> tuple[list[dict], list[dict]]:
+def classify_engines(catalog: list, model_id: str, llama_version: str = "") -> tuple[list[dict], list[dict]]:
     """Keep installed engines that can read this weight. Skip the rest."""
     fmt = weight_format(model_id)
     use: list[dict] = []
     skip: list[dict] = []
+    seen: set[str] = set()
+    if fmt == "gguf":
+        use.append(
+            {
+                "engine": "llama.cpp",
+                "name": "llama.cpp",
+                "formats": ["gguf"],
+                "installed": True,
+                "version": str(llama_version or "").strip(),
+                "current": True,
+            }
+        )
+        seen.add("llama.cpp")
     for eng in catalog or []:
-        eid = str(eng.get("engine") or "")
+        eid = str(eng.get("engine") or "").strip().lower()
+        if not eid or eid in seen or eid in ("auto", "default", "llamacpp"):
+            continue
+        seen.add(eid)
         brief = {
             "engine": eid,
             "name": eng.get("name") or eid,
             "formats": list(eng.get("formats") or []),
             "version": str(eng.get("installed_version") or eng.get("version") or "").strip(),
-            "current": bool(eng.get("current")),
+            "current": False,
         }
         formats = [str(item).lower() for item in brief["formats"]]
         if not eng.get("installed"):
@@ -412,8 +428,6 @@ def classify_engines(catalog: list, model_id: str) -> tuple[list[dict], list[dic
             skip.append({**brief, "reason": "format"})
             continue
         use.append({**brief, "installed": True})
-    if fmt == "gguf" and not use:
-        use.append({"engine": "auto", "name": "auto", "formats": ["gguf"], "installed": True})
     return use, skip
 
 
@@ -433,7 +447,7 @@ def build_variants(modes: list, drafts: list, engines: list, fmt: str) -> list[d
     seen: set[tuple] = set()
     for eng in engines:
         eid = str(eng.get("engine") or "auto")
-        speculative_ok = fmt == "gguf" and eid in ("strata", "auto", "")
+        speculative_ok = fmt == "gguf" and eid in ("strata", "auto", "", "llama.cpp")
         plan: list[tuple[str, int | None]] = []
         if speculative_ok:
             for mode in chosen:
@@ -453,7 +467,7 @@ def build_variants(modes: list, drafts: list, engines: list, fmt: str) -> list[d
                 "engine": eid,
                 "engine_name": eng.get("name") or eid,
                 "engine_version": str(eng.get("version") or ""),
-                "load_engine": eid if eid in ("vllm", "sglang", "tabbyapi") else None,
+                "load_engine": "auto" if eid in ("llama.cpp", "auto", "") else (eid if eid in ("vllm", "sglang", "tabbyapi", "strata") else None),
                 "speculative_type": mode,
                 "spec_draft_n_max": n,
             })
@@ -639,6 +653,15 @@ class Unsloth:
                 )
         return rows
 
+    def llama_cpp_version(self) -> str:
+        try:
+            code, data, _text = self.get_json("/api/inference/status", timeout=8)
+        except UnslothError:
+            return ""
+        if code >= 400 or not isinstance(data, dict):
+            return ""
+        return str(data.get("llama_cpp_installed_tag") or "").strip()
+
     def engines(self) -> list:
         try:
             code, data, text = self.get_json("/api/engines", timeout=20)
@@ -705,7 +728,7 @@ class Unsloth:
             body["gguf_variant"] = variant
         if cache_type_kv in KV_CHOICES and cache_type_kv:
             body["cache_type_kv"] = cache_type_kv
-        if engine in ("vllm", "sglang", "tabbyapi"):
+        if engine in ("vllm", "sglang", "tabbyapi", "strata", "auto"):
             body["engine"] = engine
         if speculative_type:
             body["speculative_type"] = speculative_type
@@ -988,7 +1011,9 @@ def load_watched(
 
 def engine_for_load(run: dict) -> str | None:
     eid = str(run.get("load_engine") or run.get("engine") or "").lower()
-    if eid in ("vllm", "sglang", "tabbyapi"):
+    if eid in ("llama.cpp", "llamacpp", "auto"):
+        return "auto"
+    if eid in ("vllm", "sglang", "tabbyapi", "strata"):
         return eid
     return None
 
@@ -1205,18 +1230,11 @@ def run_job(settings: dict) -> None:
             catalog = client.engines()
         except UnslothError as exc:
             log(f"engines nicht lesbar: {exc.detail[:160]}")
-        use, skip = classify_engines(catalog, model)
+        use, skip = classify_engines(catalog, model, client.llama_cpp_version())
         requested = settings.get("engines")
         if isinstance(requested, list):
             wanted = {str(item).lower() for item in requested}
-
-            def matches(eng: dict) -> bool:
-                eid = str(eng.get("engine") or "").lower()
-                if eid in wanted:
-                    return True
-                return eid in ("auto", "strata") and bool(wanted & {"auto", "strata", "gguf"})
-
-            chosen = [eng for eng in use if matches(eng)]
+            chosen = [eng for eng in use if str(eng.get("engine") or "").lower() in wanted]
             if not chosen:
                 raise UnslothError("no_engine", "keine passende Engine")
             use = chosen
@@ -1671,11 +1689,13 @@ class Handler(BaseHTTPRequestHandler):
         model = (query.get("model") or [""])[0]
         cfg = load_config()
         try:
-            catalog = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "").engines()
+            client = Unsloth(cfg.get("unsloth_url") or "", cfg.get("api_key") or "")
+            catalog = client.engines()
+            tag = client.llama_cpp_version()
         except UnslothError as exc:
             self._json({"error": exc.code, "detail": exc.detail, "use": [], "skip": []}, 502)
             return
-        use, skip = classify_engines(catalog, model)
+        use, skip = classify_engines(catalog, model, tag)
         self._json({"ok": True, "format": weight_format(model), "use": use, "skip": skip})
 
     def _save_config(self, payload: dict) -> None:
@@ -1805,18 +1825,24 @@ def self_test() -> int:
             {"engine": "tabbyapi", "name": "ExLlamaV3", "installed": False, "formats": ["exl3", "safetensors"]},
         ],
         "freak/Cyber-GGUF:Q6_K",
+        "b13146",
     )
-    assert [item["engine"] for item in use] == ["strata"], use
+    assert [item["engine"] for item in use] == ["llama.cpp", "strata"], use
     assert {item["engine"] for item in skip} == {"vllm", "sglang", "tabbyapi"}
     assert all(item["reason"] == "not_installed" for item in skip)
     variants = build_variants(["off", "mtp"], [2, 4], use, "gguf")
-    assert [(item["speculative_type"], item["spec_draft_n_max"]) for item in variants] == [
-        ("off", None),
-        ("mtp", 2),
-        ("mtp", 4),
+    assert [(item["engine"], item["speculative_type"], item["spec_draft_n_max"], item["load_engine"]) for item in variants] == [
+        ("llama.cpp", "off", None, "auto"),
+        ("llama.cpp", "mtp", 2, "auto"),
+        ("llama.cpp", "mtp", 4, "auto"),
+        ("strata", "off", None, "strata"),
+        ("strata", "mtp", 2, "strata"),
+        ("strata", "mtp", 4, "strata"),
     ]
-    assert variants[0]["engine_version"] == "0.2.28"
-    assert setting_label(variants[0]) == "Strata 0.2.28 · off"
+    assert variants[0]["engine_version"] == "b13146"
+    assert variants[3]["engine_version"] == "0.2.28"
+    assert setting_label(variants[0]) == "llama.cpp b13146 · off"
+    assert setting_label(variants[3]) == "Strata 0.2.28 · off"
     safe_use, safe_skip = classify_engines(
         [
             {"engine": "vllm", "name": "vLLM", "installed": True, "formats": ["safetensors"]},
