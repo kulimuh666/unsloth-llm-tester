@@ -9,8 +9,11 @@ unless the user picks more rows. Engines that are not installed are skipped.
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -22,7 +25,9 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
+REPO = "kulimuh666/unsloth-llm-tester"
+GITHUB_URL = f"https://github.com/{REPO}"
 HOST = "127.0.0.1"
 PORT = 8792
 APP = "Unsloth LLM Tester"
@@ -105,6 +110,101 @@ def log(msg: str) -> None:
     with LOCK:
         JOB["log"].append(line)
         del JOB["log"][:-120]
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+_UPDATE_CACHE = {"at": 0.0, "latest": "", "error": ""}
+
+
+def fetch_remote_version() -> str:
+    raw = subprocess.check_output(
+        ["gh", "api", f"repos/{REPO}/contents/server.py?ref=main", "--jq", ".content"],
+        text=True,
+        timeout=20,
+    )
+    text = base64.b64decode("".join(raw.split())).decode("utf-8", "replace")
+    match = re.search(r'(?m)^VERSION\s*=\s*"(\d+\.\d+\.\d+)"', text)
+    if not match:
+        raise RuntimeError("no version on main")
+    return match.group(1)
+
+
+def latest_version() -> tuple[str, str]:
+    now = time.time()
+    cached = _UPDATE_CACHE
+    if now - float(cached["at"]) < 300 and (cached["latest"] or cached["error"]):
+        return str(cached["latest"]), str(cached["error"])
+    latest, error = "", ""
+    try:
+        latest = fetch_remote_version()
+    except Exception as exc:
+        error = type(exc).__name__
+        log(f"update check failed: {error}")
+    cached.update(at=now, latest=latest, error=error)
+    return latest, error
+
+
+def update_status() -> dict:
+    latest, error = latest_version()
+    remote = parse_version(latest)
+    local = parse_version(VERSION)
+    return {
+        "ok": not error,
+        "version": VERSION,
+        "latest": latest,
+        "update": bool(latest) and remote > local,
+        "url": GITHUB_URL,
+        "error": error,
+    }
+
+
+def job_busy() -> bool:
+    with LOCK:
+        return JOB.get("status") in ("running", "stopping")
+
+
+def pull_main() -> None:
+    token = subprocess.check_output(["gh", "auth", "token"], text=True, timeout=15).strip()
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    cmd = [
+        "git",
+        "-c",
+        f"safe.directory={ROOT}",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "http.version=HTTP/1.1",
+        "-c",
+        f"http.extraheader=AUTHORIZATION: Basic {basic}",
+        "pull",
+        "--ff-only",
+        "origin",
+        "main",
+    ]
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0:
+        log("update pull failed")
+        raise RuntimeError("pull failed")
+    log("update pulled")
+
+
+def schedule_restart() -> None:
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        ["cmd", "/c", "ping -n 3 127.0.0.1 >nul & py -3.15 server.py"],
+        cwd=str(ROOT),
+        creationflags=flags,
+        close_fds=True,
+    )
+    threading.Timer(0.4, lambda: os._exit(0)).start()
 
 
 def read_json(path: Path, default):
@@ -1478,7 +1578,10 @@ class Handler(BaseHTTPRequestHandler):
             self._file(ROOT / "app.js", "text/javascript; charset=utf-8")
             return
         if path == "/api/health":
-            self._json({"ok": True, "version": VERSION, "port": PORT, "app": APP})
+            self._json({"ok": True, "version": VERSION, "port": PORT, "app": APP, "url": GITHUB_URL})
+            return
+        if path == "/api/update":
+            self._json(update_status())
             return
         if path == "/api/config":
             cfg = load_config()
@@ -1533,7 +1636,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/results/delete":
             self._delete(payload)
             return
+        if path == "/api/update":
+            self._apply_update()
+            return
         self._json({"error": "not_found"}, 404)
+
+    def _apply_update(self) -> None:
+        if job_busy():
+            self._json({"error": "busy"}, 409)
+            return
+        try:
+            pull_main()
+        except Exception:
+            self._json({"error": "pull_failed"}, 502)
+            return
+        _UPDATE_CACHE.update(at=0.0, latest="", error="")
+        self._json({"ok": True, "restarting": True, "version": VERSION})
+        schedule_restart()
 
     def _models(self) -> None:
         cfg = load_config()
@@ -1648,6 +1767,7 @@ def serve() -> None:
             save_config(default_config())
         except OSError as exc:
             log(f"config create failed: {exc}")
+    ThreadingHTTPServer.allow_reuse_address = True
     httpd = ThreadingHTTPServer((HOST, PORT), Handler)
     httpd.daemon_threads = True
     log(f"{APP} {VERSION} http://{HOST}:{PORT}/")
@@ -1845,6 +1965,9 @@ def self_test() -> int:
     finally:
         ROOT = old
         httpd.shutdown()
+    assert parse_version("1.2.2") == (1, 2, 2)
+    assert parse_version("1.10.0") > parse_version("1.2.2")
+    assert not (parse_version("1.2.2") > parse_version("1.2.2"))
     print("self-test ok")
     return 0
 

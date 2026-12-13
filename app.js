@@ -39,7 +39,15 @@ const I18N = {
     setting: "Einstellung",
     skipped: "übersprungen",
     notInstalled: "nicht installiert",
-    wrongFormat: "falsches Format"
+    wrongFormat: "falsches Format",
+    updateChecking: "prüfe Updates …",
+    upToDate: "aktuell",
+    updateOffer: "Update {version}",
+    updateBtn: "Update",
+    updateFailed: "Update-Prüfung fehlgeschlagen",
+    updateBusy: "Test läuft noch",
+    updateWorking: "aktualisiere …",
+    updateRestart: "neu gestartet"
   },
   en: {
     tagline: "No model of its own. Finds the fastest engine and MTP setting.",
@@ -81,7 +89,15 @@ const I18N = {
     setting: "Setting",
     skipped: "skipped",
     notInstalled: "not installed",
-    wrongFormat: "wrong format"
+    wrongFormat: "wrong format",
+    updateChecking: "checking for updates …",
+    upToDate: "up to date",
+    updateOffer: "Update {version}",
+    updateBtn: "Update",
+    updateFailed: "update check failed",
+    updateBusy: "a test is still running",
+    updateWorking: "updating …",
+    updateRestart: "restarted"
   }
 };
 const STEP_ORDER = [8192, 16384, 32768, 65536, 131072, 262144, 524288];
@@ -473,10 +489,37 @@ async function startTest() {
   poll();
 }
 
+async function checkUpdate() {
+  const note = el("update-note");
+  const button = el("update");
+  if (note) note.textContent = t("updateChecking");
+  try {
+    const data = await api("/api/update");
+    const shown = el("app-ver");
+    if (shown && data.version) shown.textContent = "v" + data.version;
+    const link = el("github");
+    if (link && data.url) link.href = data.url;
+    if (data.update) {
+      if (note) note.textContent = t("updateOffer").replace("{version}", data.latest || "");
+      if (button) button.hidden = false;
+    } else if (data.error) {
+      if (note) note.textContent = t("updateFailed");
+      if (button) button.hidden = true;
+    } else {
+      if (note) note.textContent = t("upToDate");
+      if (button) button.hidden = true;
+    }
+  } catch (err) {
+    if (note) note.textContent = t("updateFailed");
+  }
+}
+
 async function init() {
   const health = await api("/api/health");
   const ver = el("ver");
   if (ver) ver.textContent = health.version || "";
+  const bar = el("app-ver");
+  if (bar) bar.textContent = "v" + (health.version || "");
   const cfg = await api("/api/config");
   LANG = cfg.language === "en" ? "en" : "de";
   LABELS = cfg.step_labels || {};
@@ -491,8 +534,24 @@ async function init() {
   }
   await loadResults();
   poll();
+  checkUpdate();
 }
 
+on("update", "click", async () => {
+  const note = el("update-note");
+  const button = el("update");
+  if (button) button.disabled = true;
+  if (note) note.textContent = t("updateWorking");
+  try {
+    await api("/api/update", { method: "POST" });
+    if (note) note.textContent = t("updateRestart");
+    setTimeout(() => location.reload(), 2500);
+  } catch (err) {
+    if (button) button.disabled = false;
+    const busy = err.payload && err.payload.error === "busy";
+    if (note) note.textContent = busy ? t("updateBusy") : t("updateFailed");
+  }
+});
 on("lang-de", "click", () => { LANG = "de"; applyLang(); saveConfig().catch(() => {}); });
 on("lang-en", "click", () => { LANG = "en"; applyLang(); saveConfig().catch(() => {}); });
 on("save", "click", () => saveConfig().catch((err) => {
