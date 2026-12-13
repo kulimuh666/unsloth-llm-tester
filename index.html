@@ -1,0 +1,470 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Unsloth LLM Tester</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --card: #171a21;
+    --text: #e7e9ee;
+    --muted: #9aa3b2;
+    --line: #2a3140;
+    --accent: #7aa2ff;
+    --ok: #7fd99a;
+    --warn: #e6c07b;
+    --bad: #f07178;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  header { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; }
+  h2 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  .sub { color: var(--muted); font-size: 12px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+  input[type="text"], input[type="password"], input[type="number"], select {
+    width: 100%; background: #0f1115; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 10px; font: inherit;
+  }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row3 { display: grid; grid-template-columns: 1.4fr 1fr auto; gap: 10px; align-items: end; }
+  .checks { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 0; }
+  .checks label { color: var(--text); font-size: 13px; display: flex; gap: 6px; align-items: center; margin: 0; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, .lang button {
+    background: #243049; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 12px; font: inherit; cursor: pointer;
+  }
+  button.primary { background: #2a3f74; border-color: #3d5696; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .lang button[aria-pressed="true"] { border-color: var(--accent); color: white; }
+  #log {
+    min-height: 120px; max-height: 220px; overflow: auto; margin: 0;
+    background: #0c0e13; border-radius: 8px; padding: 8px; color: #c5d0de;
+    font: 12px/1.4 ui-monospace, Consolas, monospace; white-space: pre-wrap;
+  }
+  #progress { min-height: 22px; color: var(--warn); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { border-bottom: 1px solid var(--line); padding: 6px 4px; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  .ok { color: var(--ok); }
+  .below { color: var(--warn); }
+  .bad { color: var(--bad); }
+  .muted { color: var(--muted); }
+  #results { min-height: 88px; overflow-x: auto; }
+  #help { min-height: 120px; }
+  #help p { margin: 0 0 8px; }
+  .warnbox { color: var(--warn); min-height: 18px; }
+  .knee { font-size: 16px; margin: 8px 0; }
+  @media (max-width: 800px) {
+    .row, .row3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Unsloth LLM Tester <span class="sub" id="ver"></span></h1>
+      <div class="sub" data-i18n="tagline"></div>
+    </div>
+    <div class="lang bar">
+      <button type="button" id="lang-de" aria-pressed="true">DE</button>
+      <button type="button" id="lang-en" aria-pressed="false">EN</button>
+    </div>
+  </header>
+
+  <section id="connect">
+    <h2 data-i18n="connect"></h2>
+    <div class="row3">
+      <div>
+        <label data-i18n="url"></label>
+        <input id="url" type="text" spellcheck="false" value="http://127.0.0.1:8888">
+      </div>
+      <div>
+        <label data-i18n="key"></label>
+        <input id="key" type="password" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="bar">
+        <button type="button" id="save" data-i18n="save"></button>
+        <button type="button" id="refresh" data-i18n="refresh"></button>
+      </div>
+    </div>
+    <p class="sub" id="conn-status"></p>
+  </section>
+
+  <section id="setup">
+    <h2 data-i18n="setup"></h2>
+    <div class="row">
+      <div>
+        <label data-i18n="model"></label>
+        <select id="model"></select>
+      </div>
+      <div>
+        <label data-i18n="modelManual"></label>
+        <input id="model-manual" type="text" spellcheck="false">
+      </div>
+    </div>
+    <div class="checks" id="steps"></div>
+    <div class="row">
+      <div>
+        <label data-i18n="threshold"></label>
+        <input id="threshold" type="number" min="50" max="99" value="90">
+      </div>
+      <div>
+        <label data-i18n="kv"></label>
+        <select id="kv">
+          <option value="">default</option>
+          <option value="f16">f16</option>
+          <option value="q8_0">q8_0</option>
+          <option value="q4_0">q4_0</option>
+        </select>
+      </div>
+    </div>
+    <div class="checks">
+      <label><input id="load-contexts" type="checkbox" checked> <span data-i18n="loadContexts"></span></label>
+    </div>
+    <p class="warnbox" id="oom-warn"></p>
+    <div class="bar">
+      <button type="button" class="primary" id="start" data-i18n="start"></button>
+      <button type="button" id="stop" data-i18n="stop"></button>
+    </div>
+  </section>
+
+  <section id="live">
+    <h2 data-i18n="live"></h2>
+    <div class="knee" id="knee"></div>
+    <div id="progress"></div>
+    <pre id="log"></pre>
+  </section>
+
+  <section id="results">
+    <h2 data-i18n="results"></h2>
+    <div id="table-wrap"></div>
+  </section>
+
+  <section id="help">
+    <h2 data-i18n="helpTitle"></h2>
+    <div id="help-de">
+      <p>Die App lädt kein eigenes Modell. Sie steuert nur Unsloth: Modell wählen, Kontext laden, Prompt füllen, Tokens/s messen, Ergebnis speichern.</p>
+      <p>Basis ist der Median aus zwei Läufen bei gefülltem 8k-Kontext, nach einem verworfenen Warmup. Danach werden die angehakten Stufen gefüllt. Die höchste Stufe mit mindestens 90&nbsp;% der Basis-Decode-Rate ist das Knie. Die erste Stufe darunter wird gespeichert, dann Stopp. Out-of-Memory ist ein Ergebnis, keine 0 Tokens/s.</p>
+      <p>„Kontexte laden“ braucht einen vollen API-Key. Ein Key „Inference only“ darf nur listen und chatten. Ohne Laden misst die App das bereits geladene Modell bis zu seinem Kontextfenster.</p>
+      <p>256k und 512k sind standardmäßig aus. Ein zu großes Fenster kann die GPU leeren und diesen PC hart neu starten. Vergleichbar sind Spalten mit demselben Kontext, nicht die Knie allein.</p>
+      <p>Der Key steht nur in config.json neben der App, nicht im Log und nicht im Git. Ergebnisse: results.json. Log: Unsloth-LLM-Tester.log. Start: Start-Unsloth-LLM-Tester.bat</p>
+    </div>
+    <div id="help-en" hidden>
+      <p>This app loads no model of its own. It only drives Unsloth: pick a model, load a context, fill a prompt, measure tokens/s, save the run.</p>
+      <p>The baseline is the median of two runs at a filled 8k context, after one discarded warmup. Checked steps are filled next. The knee is the largest step still at or above 90% of that decode rate. The first step below is saved, then the run stops. Out of memory is a result, not 0 tokens/s.</p>
+      <p>“Load contexts” needs a full API key. An “inference only” key can list and chat, not load. With loading off, the app measures the model already loaded in Unsloth, up to its current context.</p>
+      <p>256k and 512k are off by default. A window that does not fit can OOM the GPU and hard-reboot this PC. Compare a context column across models; knees alone are not the same test.</p>
+      <p>The key stays in config.json next to the app. It is not written to the log or to git. Results: results.json. Log: Unsloth-LLM-Tester.log. Start: Start-Unsloth-LLM-Tester.bat</p>
+    </div>
+  </section>
+</main>
+<script>
+const I18N = {
+  de: {
+    tagline: "Kein eigenes Modell. Misst, bis die Decode-Rate unter 90 % der 8k-Basis fällt.",
+    connect: "Unsloth",
+    url: "Adresse",
+    key: "API-Key (voll, zum Laden)",
+    save: "Speichern",
+    refresh: "Modelle",
+    setup: "Test",
+    model: "Modell",
+    modelManual: "oder Modell-ID",
+    threshold: "Schwelle in % der 8k-Decode-Rate",
+    kv: "KV-Cache beim Laden",
+    loadContexts: "Kontexte laden (voller Key, ein Modell im Speicher)",
+    start: "Test starten",
+    stop: "Stopp",
+    live: "Lauf",
+    results: "Vergleich",
+    helpTitle: "Hilfe",
+    noModel: "kein Modell gewählt",
+    saved: "gespeichert",
+    unreachable: "Unsloth nicht erreichbar",
+    empty: "noch keine Läufe",
+    warn: "256k/512k können den PC per Speichermangel neu starten.",
+    knee: "Knie",
+    baseline: "Basis",
+    status: "Status",
+    del: "löschen"
+  },
+  en: {
+    tagline: "No model of its own. Measures until decode falls below 90% of the 8k baseline.",
+    connect: "Unsloth",
+    url: "Address",
+    key: "API key (full, required to load)",
+    save: "Save",
+    refresh: "Models",
+    setup: "Test",
+    model: "Model",
+    modelManual: "or model id",
+    threshold: "Threshold, % of 8k decode rate",
+    kv: "KV cache when loading",
+    loadContexts: "Load contexts (full key, one model in memory)",
+    start: "Start test",
+    stop: "Stop",
+    live: "Run",
+    results: "Comparison",
+    helpTitle: "Help",
+    noModel: "no model selected",
+    saved: "saved",
+    unreachable: "Unsloth is not reachable",
+    empty: "no runs yet",
+    warn: "256k/512k can hard-reboot this PC if they do not fit.",
+    knee: "Knee",
+    baseline: "Baseline",
+    status: "Status",
+    del: "delete"
+  }
+};
+const STEP_ORDER = [8192, 16384, 32768, 65536, 131072, 262144, 524288];
+const STEP_ON = new Set([8192, 16384, 32768, 65536, 131072]);
+let LANG = "de";
+let LABELS = {};
+let pollTimer = 0;
+
+function t(key) { return (I18N[LANG] && I18N[LANG][key]) || key; }
+
+function applyLang() {
+  document.documentElement.lang = LANG;
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    el.textContent = t(el.getAttribute("data-i18n"));
+  });
+  document.getElementById("lang-de").setAttribute("aria-pressed", LANG === "de" ? "true" : "false");
+  document.getElementById("lang-en").setAttribute("aria-pressed", LANG === "en" ? "true" : "false");
+  document.getElementById("help-de").hidden = LANG !== "de";
+  document.getElementById("help-en").hidden = LANG !== "en";
+  oomWarn();
+}
+
+function fmtCtx(n) { return LABELS[String(n)] || String(n); }
+
+function oomWarn() {
+  const big = [...document.querySelectorAll("#steps input:checked")].some((el) => Number(el.value) >= 262144);
+  document.getElementById("oom-warn").textContent = big ? t("warn") : "";
+}
+
+function selectedModel() {
+  const manual = document.getElementById("model-manual").value.trim();
+  if (manual) return manual;
+  return document.getElementById("model").value || "";
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.detail || data.error || res.statusText);
+    err.payload = data;
+    throw err;
+  }
+  return data;
+}
+
+async function saveConfig(extra) {
+  const body = Object.assign({
+    unsloth_url: document.getElementById("url").value.trim(),
+    api_key: document.getElementById("key").value,
+    language: LANG
+  }, extra || {});
+  await api("/api/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  document.getElementById("conn-status").textContent = t("saved");
+}
+
+async function refreshModels() {
+  const status = document.getElementById("conn-status");
+  try {
+    await saveConfig();
+    const data = await api("/api/models");
+    const sel = document.getElementById("model");
+    const current = sel.value;
+    sel.replaceChildren();
+    (data.models || []).forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.id + (m.loaded ? "  · loaded" : "");
+      sel.appendChild(opt);
+    });
+    if (current) sel.value = current;
+    const loaded = (data.models || []).filter((m) => m.loaded).length;
+    status.textContent = (data.models || []).length + " models, " + loaded + " loaded";
+  } catch (err) {
+    status.textContent = t("unreachable") + (err.message ? " — " + err.message : "");
+  }
+}
+
+function buildSteps(labels) {
+  LABELS = labels || {};
+  const box = document.getElementById("steps");
+  box.innerHTML = "";
+  STEP_ORDER.forEach((n) => {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = String(n);
+    input.checked = STEP_ON.has(n);
+    input.addEventListener("change", oomWarn);
+    label.appendChild(input);
+    label.appendChild(document.createTextNode(" " + (LABELS[String(n)] || n)));
+    box.appendChild(label);
+  });
+  oomWarn();
+}
+
+function renderResults(data) {
+  const wrap = document.getElementById("table-wrap");
+  const runs = (data && data.runs) || [];
+  if (!runs.length) {
+    wrap.textContent = "";
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = t("empty");
+    wrap.appendChild(p);
+    return;
+  }
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const hr = document.createElement("tr");
+  [ "ID", "Model", t("knee"), t("baseline") ].concat(STEP_ORDER.map(fmtCtx)).concat([ t("status"), "" ]).forEach((name) => {
+    const th = document.createElement("th");
+    th.textContent = name;
+    hr.appendChild(th);
+  });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  runs.forEach((run) => {
+    const byCtx = {};
+    (run.steps || []).forEach((s) => { byCtx[s.context] = s; });
+    const tr = document.createElement("tr");
+    function cell(text, cls) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (cls) td.className = cls;
+      tr.appendChild(td);
+    }
+    cell(run.id || "");
+    cell(run.model || "");
+    cell(run.knee_context ? fmtCtx(run.knee_context) : "–");
+    cell(run.baseline_decode_tps != null ? String(run.baseline_decode_tps) : "–");
+    STEP_ORDER.forEach((n) => {
+      const s = byCtx[n];
+      if (!s || s.decode_tps == null) cell(s ? s.status : "–", "muted");
+      else cell(String(s.decode_tps), s.status === "ok" ? "ok" : (s.status === "below" ? "below" : ""));
+    });
+    cell(run.status || "");
+    const td = document.createElement("td");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = t("del");
+    btn.addEventListener("click", async () => {
+      await api("/api/results/delete", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: run.id }) });
+      loadResults();
+    });
+    td.appendChild(btn);
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  wrap.textContent = "";
+  wrap.appendChild(table);
+}
+
+async function loadResults() {
+  try { renderResults(await api("/api/results")); } catch (err) { /* keep the last table */ }
+}
+
+function showRun(job) {
+  const run = job.run || {};
+  const knee = document.getElementById("knee");
+  if (run.knee_context) {
+    knee.textContent = t("knee") + ": " + fmtCtx(run.knee_context) +
+      (run.baseline_decode_tps != null ? "   " + t("baseline") + " " + run.baseline_decode_tps + " t/s" : "");
+  } else {
+    knee.textContent = "";
+  }
+  document.getElementById("progress").textContent = [job.status, job.phase, job.message].filter(Boolean).join("  ·  ");
+  document.getElementById("log").textContent = (job.log || []).join("\n");
+  const running = job.status === "running" || job.status === "stopping";
+  document.getElementById("start").disabled = running;
+  document.getElementById("stop").disabled = !running;
+}
+
+async function poll() {
+  try {
+    const job = await api("/api/test/status");
+    showRun(job);
+    if (job.status === "running" || job.status === "stopping") {
+      pollTimer = setTimeout(poll, 1000);
+    } else {
+      loadResults();
+    }
+  } catch (err) {
+    pollTimer = setTimeout(poll, 2000);
+  }
+}
+
+async function startTest() {
+  const model = selectedModel();
+  if (!model) {
+    document.getElementById("conn-status").textContent = t("noModel");
+    return;
+  }
+  const steps = [...document.querySelectorAll("#steps input:checked")].map((el) => Number(el.value));
+  await saveConfig();
+  await api("/api/test/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      steps,
+      threshold: Number(document.getElementById("threshold").value) / 100,
+      max_tokens: 128,
+      repeats: 2,
+      load_contexts: document.getElementById("load-contexts").checked,
+      cache_type_kv: document.getElementById("kv").value
+    })
+  });
+  if (pollTimer) clearTimeout(pollTimer);
+  poll();
+}
+
+async function init() {
+  const health = await api("/api/health");
+  document.getElementById("ver").textContent = health.version || "";
+  const cfg = await api("/api/config");
+  LANG = cfg.language === "en" ? "en" : "de";
+  document.getElementById("url").value = cfg.unsloth_url || "http://127.0.0.1:8888";
+  document.getElementById("key").value = cfg.api_key || "";
+  buildSteps(cfg.step_labels);
+  applyLang();
+  await loadResults();
+  poll();
+}
+
+document.getElementById("lang-de").addEventListener("click", () => { LANG = "de"; applyLang(); saveConfig().catch(() => {}); });
+document.getElementById("lang-en").addEventListener("click", () => { LANG = "en"; applyLang(); saveConfig().catch(() => {}); });
+document.getElementById("save").addEventListener("click", () => saveConfig().catch((err) => {
+  document.getElementById("conn-status").textContent = err.message;
+}));
+document.getElementById("refresh").addEventListener("click", refreshModels);
+document.getElementById("start").addEventListener("click", () => startTest().catch((err) => {
+  document.getElementById("progress").textContent = err.message;
+}));
+document.getElementById("stop").addEventListener("click", () => api("/api/test/stop", { method: "POST" }).catch(() => {}));
+init().catch((err) => { document.getElementById("conn-status").textContent = err.message; });
+</script>
+</body>
+</html>

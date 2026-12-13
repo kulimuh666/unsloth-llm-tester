@@ -1,0 +1,7 @@
+config.json
+results.json
+state.json
+*.log
+__pycache__/
+*.pyc
+*.tmp
