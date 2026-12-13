@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Auswertung — Unsloth LLM Tester</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Unsloth LLM Tester <span class="sub" id="ver"></span></h1>
+      <div class="sub" data-i18n="tagline"></div>
+      <nav>
+        <a href="/" data-i18n="navTest"></a>
+        <a href="/auswertung" aria-current="page" data-i18n="navEval"></a>
+      </nav>
+    </div>
+    <div class="lang bar">
+      <button type="button" id="lang-de" aria-pressed="true">DE</button>
+      <button type="button" id="lang-en" aria-pressed="false">EN</button>
+    </div>
+  </header>
+
+  <section id="results">
+    <h2 data-i18n="results"></h2>
+    <div id="chart-wrap"><canvas id="chart" width="1000" height="260"></canvas></div>
+    <p class="muted" id="chart-empty"></p>
+    <div class="bar">
+      <button type="button" id="bench" data-i18n="bench"></button>
+    </div>
+    <p class="muted" id="bench-note" data-i18n="benchNote"></p>
+    <p id="bench-status"></p>
+    <div id="table-wrap"></div>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -22,7 +22,8 @@ Unsloth has to be running, default `http://127.0.0.1:8888`. Loading contexts nee
 6. 256k und 512k sind standardmäßig aus. Zu große Fenster können die GPU leeren und den PC neu starten.
 7. Fair vergleichen: dieselbe Kontext-Spalte, nicht nur das Knie. Im Diagramm Zeilen abwählen.
 8. Nicht installierte Engines werden übersprungen. MTP und n_draft nur bei GGUF.
-9. Intelligenztest nur für die schnellste Einstellung. Weitere Zeilen in der Tabelle anhaken.
+9. Der Intelligenztest läuft nur für die schnellste Einstellung. Weitere Zeilen auf der Seite Auswertung anhaken.
+10. Diagramm und Tabelle: http://127.0.0.1:8792/auswertung
 
 1. Discard one warmup. Two filled-8k runs, median decode tokens/s = baseline.
 2. Fill the checked steps: 16k, 32k, 65k, 128k, 256k, 512k.
@@ -32,14 +33,17 @@ Unsloth has to be running, default `http://127.0.0.1:8888`. Loading contexts nee
 6. 256k and 512k are off by default. A window that does not fit can OOM the GPU and reboot the PC.
 7. Compare the same context column across models. Knees alone are not the same test. Untick rows to hide them on the chart.
 8. Engines that are not installed are skipped. MTP and n_draft apply to GGUF only.
-9. The intelligence set runs only for the fastest setting. Tick more rows to add them.
+9. The intelligence set runs only for the fastest setting. Tick more rows on the results page.
+10. Chart and table: http://127.0.0.1:8792/auswertung
 
 ## Dateien / Files
 
 | Datei | Inhalt |
 |---|---|
 | `server.py` | stdlib HTTP auf 127.0.0.1:8792 |
-| `index.html` | Oberfläche, Deutsch/Englisch |
+| `index.html` | Testseite, Deutsch/Englisch |
+| `auswertung.html` | Diagramm und Tabelle |
+| `app.css`, `app.js` | gemeinsame Oberfläche |
 | `config.json` | Adresse, Key, Sprache — nicht im Git |
 | `results.json` | alle Läufe — nicht im Git |
 | `Unsloth-LLM-Tester.log` | Log — nicht im Git |

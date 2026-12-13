@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOST = "127.0.0.1"
 PORT = 8792
 APP = "Unsloth LLM Tester"
@@ -1459,6 +1459,15 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/", "/index.html"):
             self._file(ROOT / "index.html", "text/html; charset=utf-8")
+            return
+        if path == "/auswertung":
+            self._file(ROOT / "auswertung.html", "text/html; charset=utf-8")
+            return
+        if path == "/app.css":
+            self._file(ROOT / "app.css", "text/css; charset=utf-8")
+            return
+        if path == "/app.js":
+            self._file(ROOT / "app.js", "text/javascript; charset=utf-8")
             return
         if path == "/api/health":
             self._json({"ok": True, "version": VERSION, "port": PORT, "app": APP})
